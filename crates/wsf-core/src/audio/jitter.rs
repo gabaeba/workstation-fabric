@@ -135,10 +135,10 @@ impl JitterBuffer {
         let now = now.as_secs_f64();
         let mut ext = self.unwrap(seq);
         let mut raw = now - seconds(ext as i64 - self.origin as i64);
-        let late = self.next.is_some_and(|next| ext < next);
-        let ahead = self
-            .highest
-            .is_some_and(|h| ext > h.saturating_add(MAX_HELD as u64));
+        let (held, highest) = (MAX_HELD as u64, self.highest);
+        let late = self.next.is_some_and(|next| ext < next)
+            || highest.is_some_and(|h| h > ext.saturating_add(held));
+        let ahead = highest.is_some_and(|h| ext > h.saturating_add(held));
         if late || ahead {
             if self.run.len() + 1 < LATE_RUN {
                 self.run.push((now, raw));
@@ -429,6 +429,21 @@ mod tests {
             let played = play(&mut buffer, at + f64::from(n) * 10.0 + 5.0);
             assert_eq!(played, Some(seq as u8));
         }
+    }
+
+    /// One number far behind the others, before anything played, is not where
+    /// playing starts: the buffer would conceal its way from there.
+    #[test]
+    fn a_stray_number_before_playing_is_late() {
+        let mut buffer = JitterBuffer::new();
+        arrive(&mut buffer, 0.0, 1000, false);
+        arrive(&mut buffer, 1.0, 1005u32.wrapping_sub(1 << 31), true);
+        arrive(&mut buffer, 10.0, 1001, false);
+        for seq in [1000u32, 1001] {
+            assert_eq!(play(&mut buffer, 30.0), Some(seq as u8));
+        }
+        let stats = buffer.stats();
+        assert_eq!((stats.received, stats.late, stats.concealed), (2, 1, 0));
     }
 
     /// The arrivals of the run that started the buffer again still count
