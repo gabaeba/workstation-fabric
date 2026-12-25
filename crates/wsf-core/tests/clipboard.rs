@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use support::*;
 use tokio::sync::{Notify, broadcast};
+use tokio::time::timeout;
 use wsf_core::clip::{Clip, ClipInfo, ClipKind, ClipProblem, ClipState, Pixels, encode_png};
 use wsf_core::protocol::{
-    ClipDone, ClipFailure, ClipOffer, ClipPart, ClipRefusal, ClipReply, Control, MAX_CLIPBOARD,
-    StreamOpen, read_frame, write_frame,
+    ClipDone, ClipFailure, ClipOffer, ClipPart, ClipRefusal, ClipReply, Control, Hello,
+    MAX_CLIPBOARD, StreamOpen, read_frame, write_frame,
 };
 use wsf_core::{Capability, Clipboard, DeviceId, Identity, Node, NodeEvent};
 
@@ -306,6 +307,54 @@ async fn send_raw(conn: &quinn::Connection, bytes: &[u8]) {
     recv.read_to_end(16).await.unwrap();
 }
 
+/// Both devices dialed at once. What still arrives on the session that lost
+/// says nothing about the one that won, which would keep it for good.
+#[tokio::test]
+async fn a_session_that_lost_changes_nothing() {
+    let (home, id) = new_home("clip-dup");
+    // The session that the lower ID dialed wins.
+    let raw = loop {
+        let raw = Identity::generate().unwrap();
+        if raw.id() < id {
+            break raw;
+        }
+    };
+    let tls = wsf_core::tls::server_config(&raw, transport()).unwrap();
+    let server = quinn::Endpoint::server(tls, localhost()).unwrap();
+    let dial = [server.local_addr().unwrap()];
+    let (b, _) = start(home, "clip-dup", &[raw.id()], &dial).await;
+    set(&b, raw.id(), true);
+    let mut events = b.subscribe();
+    let lost = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+    let lost = lost.await.unwrap();
+    let (mut send, mut recv) = lost.accept_bi().await.unwrap();
+    let hello: Hello = read_frame(&mut recv).await.unwrap();
+    write_frame(&mut send, &hello).await.unwrap();
+    let dialed = |by_self| {
+        let session = b.peers()[0].session.clone();
+        session.is_some_and(|s| s.dialed_by_self == by_self)
+    };
+    until(&mut events, "the first session", || dialed(true)).await;
+    let endpoint = raw_endpoint();
+    let won = raw_session(&endpoint, &raw, b.local_addr()).await.unwrap();
+    until(&mut events, "the session that wins", || dialed(false)).await;
+
+    let screens = vec![screen()];
+    for late in [
+        Control::Clipboard { share: true },
+        Control::Screens { screens },
+        Control::Ping { nonce: 1 },
+    ] {
+        write_frame(&mut send, &late).await.unwrap();
+    }
+    // Answered after what came before it.
+    while read_frame::<Control, _>(&mut recv).await.unwrap() != (Control::Pong { nonce: 1 }) {}
+    assert!(!b.peers()[0].clipboard_shared);
+    assert!(b.screens().1.is_empty());
+    drop(won);
+    b.shutdown().await;
+}
+
 #[tokio::test]
 async fn receiver_writes_only_allowed_valid_text_within_the_limit() {
     let raw = Identity::generate().unwrap();
@@ -324,6 +373,8 @@ async fn receiver_writes_only_allowed_valid_text_within_the_limit() {
     assert!(fb.written().is_empty(), "invalid UTF-8");
     send_raw(&conn, &vec![b'x'; MAX_CLIPBOARD + 1]).await;
     assert!(fb.written().is_empty(), "over the limit");
+    send_raw(&conn, b"").await;
+    assert!(fb.written().is_empty() && b.clips().is_empty(), "nothing");
     send_raw(&conn, "allowed é".as_bytes()).await;
     assert_eq!(fb.written(), ["allowed é"]);
     let largest = "y".repeat(MAX_CLIPBOARD);
@@ -334,6 +385,15 @@ async fn receiver_writes_only_allowed_valid_text_within_the_limit() {
     set(&b, raw.id(), false);
     send_raw(&conn, b"withdrawn").await;
     assert_eq!(fb.written().len(), 2, "permission withdrawn");
+    // Such a peer is turned away before it sent anything.
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &StreamOpen::Clipboard)
+        .await
+        .unwrap();
+    timeout(timeouts().handshake / 2, send.stopped())
+        .await
+        .expect("refused at once")
+        .unwrap();
     conn.close(0u32.into(), b"");
     b.shutdown().await;
 }
@@ -727,6 +787,42 @@ async fn a_text_copied_again_from_the_history_is_shared_like_a_new_one() {
     assert_eq!((now.id, now.from), (first.id, None));
     assert_eq!(pair.b.clips().len(), 2);
     assert!(pair.b.copy_clip(99).await.is_err());
+    pair.stop().await;
+}
+
+/// A file that changed since it was copied goes as it is now, in the same entry.
+/// The clipboard then holds what this node put there: a clipboard manager that
+/// touches it makes no new copy, and one for this device alone stays here.
+#[tokio::test]
+async fn a_file_that_changed_since_is_copied_again_as_it_is_now() {
+    let pair = Pair::new(true, false).await;
+    pair.fa.copy_clip(files([pair.file("doc.txt", b"one")]));
+    assert_eq!(ended(&pair.a).await, ClipState::Pasted);
+    let id = pair.a.clips()[0].id;
+
+    pair.file("doc.txt", b"second");
+    pair.a.copy_clip(id).await.unwrap();
+    let sent = |c: &ClipInfo| c.size == 6 && c.peers[0].state == ClipState::Pasted;
+    newest(&pair.a, "the new file", sent).await;
+    let arrived = pair.fb.nth(1).await.files.remove(0);
+    assert_eq!(std::fs::read(arrived).unwrap(), b"second");
+    let only_entry = || {
+        let clips = pair.a.clips();
+        assert_eq!(clips.iter().map(|c| c.id).collect::<Vec<_>>(), [id]);
+    };
+    pair.fa.set_again(|_| {}).await;
+    pair.fa.wait_polls().await;
+    only_entry();
+
+    pair.file("doc.txt", b"the third");
+    pair.a.copy_clip_here(id).await.unwrap();
+    pair.fa.set_again(|_| {}).await;
+    pair.fa.wait_polls().await;
+    only_entry();
+    let now = pair.a.clips().remove(0);
+    assert_eq!((now.size, now.peers.len()), (9, 0), "nobody has this one");
+    copy_arrives(&pair.fa, &pair.fb, "other").await;
+    assert_eq!(pair.fb.written().len(), 3, "it stayed here");
     pair.stop().await;
 }
 

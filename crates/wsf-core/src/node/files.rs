@@ -189,10 +189,13 @@ impl Files {
         self.list.iter().filter(runs).count()
     }
 
-    /// Bytes the running incoming transfers still have to write.
+    /// Bytes the running incoming transfers still have to write. One that is
+    /// stopping writes no more.
     pub(super) fn incoming_owed(&self) -> u64 {
         let runs = |e: &&Entry| {
-            e.info.direction == Direction::Incoming && e.info.state == TransferState::Running
+            e.info.direction == Direction::Incoming
+                && e.info.state == TransferState::Running
+                && e.live()
         };
         let owed = |e: &Entry| e.info.size.saturating_sub(e.done.load(Ordering::Relaxed));
         self.list
@@ -235,6 +238,18 @@ impl Files {
                 && e.info.direction == Direction::Incoming
                 && e.info.state == TransferState::Running
                 && !e.live()
+        })
+    }
+
+    /// Whether the peer of incoming transfer `id` offered that file again since.
+    fn came_again(&self, id: u32) -> bool {
+        let Some(tried) = self.list.iter().find(|e| e.info.id == id) else {
+            return false;
+        };
+        self.list.iter().any(|e| {
+            e.info.id > id
+                && e.info.direction == Direction::Incoming
+                && (e.info.peer, &e.info.name) == (tried.info.peer, &tried.info.name)
         })
     }
 
@@ -564,6 +579,41 @@ impl Inner {
         self.files_settled.notify_waiters();
     }
 
+    /// Ends incoming transfer `id`, which was given up for another session with the
+    /// peer; its part is gone. If the file comes again there, this try leaves
+    /// nothing in the list. But the peer may also have dialed anew after its
+    /// computer or its network failed, and then it does not know the file any more:
+    /// without a second offer in time the transfer failed.
+    async fn given_up(self: &Arc<Self>, id: u32, stop: &mut watch::Receiver<Option<Stop>>) {
+        let other = |s: &Option<Stop>| s.is_some_and(|s| s != Stop::Replaced);
+        tokio::select! {
+            () = self.settled(self.timeouts.handshake, |st| st.files.came_again(id)) => {}
+            // Cancelled, unpaired or stopped meanwhile.
+            _ = stop.wait_for(other) => {}
+        }
+        let mut st = self.lock();
+        if st.files.came_again(id) {
+            st.files.list.retain(|e| e.info.id != id);
+            drop(st);
+            info!(transfer = id, "file given up here, it comes again");
+            self.emit(NodeEvent::TransferProgress);
+            self.files_settled.notify_waiters();
+            return;
+        }
+        drop(st);
+        let state = stop.borrow().unwrap_or(Stop::Replaced).state();
+        self.finish(id, state, None);
+    }
+
+    /// Whether an incoming transfer on `conn` was cut off because another
+    /// session with the peer took over. Under the state lock, where the older
+    /// connection closes and its transfers are told.
+    fn superseded(&self, conn: &quinn::Connection, stop: &watch::Receiver<Option<Stop>>) -> bool {
+        let _st = self.lock();
+        let closed_here = conn.close_reason() == Some(quinn::ConnectionError::LocallyClosed);
+        *stop.borrow() == Some(Stop::Replaced) || closed_here || closed_as_duplicate(conn)
+    }
+
     /// A progress event, unless one went out less than [`PROGRESS`] ago.
     fn file_progress(&self) {
         let mut last = lock(&self.progress_at);
@@ -595,11 +645,8 @@ impl Inner {
         // once and this one lost, closed by either end): the file goes again,
         // whole, on the session that won.
         let current = self.lock().sessions.get(&peer).map(|s| s.sid);
-        let superseded = current.is_some_and(|sid| sid != session.sid)
-            || matches!(
-                session.conn.close_reason(),
-                Some(quinn::ConnectionError::ApplicationClosed(c)) if c.error_code == close::DUPLICATE
-            );
+        let superseded =
+            current.is_some_and(|sid| sid != session.sid) || closed_as_duplicate(&session.conn);
         match sent.0 {
             TransferState::Failed(Problem::Disconnected | Problem::Stalled) if superseded => {
                 (TransferState::Failed(Problem::NotConnected), None)
@@ -771,6 +818,14 @@ impl Inner {
             self.file_progress();
         }
     }
+}
+
+/// Whether the peer closed `conn` because another session took over.
+fn closed_as_duplicate(conn: &quinn::Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(c)) if c.error_code == close::DUPLICATE
+    )
 }
 
 /// How copying a file onto its stream ended early.
@@ -1218,6 +1273,8 @@ impl Inner {
             .insert(peer, Direction::Incoming, name, offer.size, state, None);
         entry.conn = Some(conn.clone());
         let slot = (entry.info.id, entry.stop.subscribe(), entry.done.clone());
+        // An older try of the same file may wait for this one.
+        self.files_settled.notify_waiters();
         match (refusal, folder) {
             (None, Some(folder)) => Ok((slot.0, slot.1, slot.2, folder, owed)),
             (refusal, _) => {
@@ -1404,6 +1461,10 @@ pub(super) async fn receive(
     inner.receiving(id, partial.reserved.clone());
     let accepted = timeout(wait, write_frame(&mut send, &FileReply::Accepted)).await;
     if !matches!(accepted, Ok(Ok(()))) {
+        if inner.superseded(&conn, &stop) {
+            drop(partial);
+            return inner.given_up(id, &mut stop).await;
+        }
         let state = TransferState::Failed(Problem::Disconnected);
         return inner.finish(id, state, None);
     }
@@ -1420,17 +1481,22 @@ pub(super) async fn receive(
             Err(why)
         }
     };
+    let superseded = match &kept {
+        Err(Take::Stopped(why)) => *why == Stop::Replaced,
+        Err(Take::Lost(_)) => inner.superseded(&conn, &stop),
+        _ => false,
+    };
     let (last, state, detail) = match kept {
         Ok(path) => {
             inner.saved_as(id, path);
             (FileDone::Saved, TransferState::Saved, None)
         }
-        Err(Take::Stopped(Stop::Replaced)) => {
+        Err(_) if superseded => {
             drop(partial);
-            // Not a failure: the sender sends it again on the other session.
+            // A sender that still has it sends it again on the other session.
             let _ = send.reset(file_code::REPLACED);
             let _ = recv.stop(file_code::REPLACED);
-            return inner.finish(id, Stop::Replaced.state(), None);
+            return inner.given_up(id, &mut stop).await;
         }
         Err(why) => {
             // The partial file goes before anyone hears of the failure.

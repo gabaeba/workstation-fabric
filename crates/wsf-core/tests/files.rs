@@ -19,8 +19,8 @@ use wsf_core::files::{
 };
 use wsf_core::kvm::{InjectEvent, Ownership};
 use wsf_core::protocol::{
-    FileDone, FileFailure, FileOffer, FileRefusal, FileReply, StreamOpen, file_code, read_frame,
-    write_frame,
+    FileDone, FileFailure, FileOffer, FileRefusal, FileReply, StreamOpen, close, file_code,
+    read_frame, write_frame,
 };
 use wsf_core::{Capability, ControlRole, DeviceId, Error, Identity, Node, NodeConfig, NodeEvent};
 
@@ -983,6 +983,8 @@ async fn a_receiver_gives_a_file_up_for_a_newer_session_and_takes_it_there() {
     trust(&home, raw.id());
     let folder = temp_home("folder");
     let disk = Arc::new(StandInDisk::default());
+    // Room for it once: the first try owes nothing any more.
+    disk.free.store(KEEP_FREE + 100, Ordering::SeqCst);
     let node = Node::start(file_config(home, "recv", &folder, &disk, &[]))
         .await
         .unwrap();
@@ -996,16 +998,69 @@ async fn a_receiver_gives_a_file_up_for_a_newer_session_and_takes_it_there() {
 
     let new = raw_session_minor(&endpoint, &raw, node.local_addr(), 4);
     let new = new.await.unwrap();
-    let (reply, mut again, mut last) = Liar::offer_on(&new.0, "notes.txt", 3).await;
+    let (reply, mut again, mut last) = Liar::offer_on(&new.0, "notes.txt", 100).await;
     assert_eq!(reply, FileReply::Accepted);
-    again.write_all(b"all").await.unwrap();
+    again.write_all(&[2; 100]).await.unwrap();
     again.finish().unwrap();
     let done: FileDone = read_frame(&mut last).await.unwrap();
     assert_eq!(done, FileDone::Saved);
     assert_eq!(names(&folder), ["notes.txt"]);
     let code = timeout(WAIT, recv.received_reset()).await.unwrap();
     assert_eq!(code.unwrap(), Some(file_code::REPLACED));
+    // One file came, in two tries: no failure is listed.
+    let mut events = node.subscribe();
+    let states = || node.files().transfers.into_iter().map(|t| t.state);
+    until(&mut events, "saved", || states().all(|s| s.is_finished())).await;
+    assert_eq!(states().collect::<Vec<_>>(), [TransferState::Saved]);
     node.shutdown().await;
+}
+
+/// The older connection may also close as a duplicate before this device knows
+/// the newer one. And a peer whose computer started anew dials again too, but does
+/// not know the file any more: then it failed, and the list says so.
+#[tokio::test]
+async fn a_file_cut_off_by_another_session_failed_unless_it_comes_again() {
+    for comes_again in [true, false] {
+        let raw = Identity::generate().unwrap();
+        let (home, _) = new_home("recv");
+        trust(&home, raw.id());
+        let folder = temp_home("folder");
+        let disk = Arc::new(StandInDisk::default());
+        let node = Node::start(file_config(home, "recv", &folder, &disk, &[]))
+            .await
+            .unwrap();
+        node.set_allow(raw.id(), Capability::Files, true).unwrap();
+        let endpoint = raw_endpoint();
+        let session = async || {
+            let session = raw_session_minor(&endpoint, &raw, node.local_addr(), 4);
+            session.await.unwrap()
+        };
+        let old = session().await;
+        let (reply, mut send, _recv) = Liar::offer_on(&old.0, "notes.txt", 100).await;
+        assert_eq!(reply, FileReply::Accepted);
+        send.write_all(&[1; 50]).await.unwrap();
+        if comes_again {
+            old.0.close(close::DUPLICATE, b"");
+        }
+        let new = session().await;
+        let mut events = node.subscribe();
+        let expected = if comes_again {
+            let (reply, mut send, mut last) = Liar::offer_on(&new.0, "notes.txt", 3).await;
+            assert_eq!(reply, FileReply::Accepted);
+            send.write_all(b"all").await.unwrap();
+            send.finish().unwrap();
+            let done: FileDone = read_frame(&mut last).await.unwrap();
+            assert_eq!(done, FileDone::Saved);
+            TransferState::Saved
+        } else {
+            TransferState::Failed(Problem::Disconnected)
+        };
+        let states = || node.files().transfers.into_iter().map(|t| t.state);
+        until(&mut events, "its end", || states().all(|s| s.is_finished())).await;
+        assert_eq!(states().collect::<Vec<_>>(), [expected]);
+        assert_eq!(names(&folder).len(), usize::from(comes_again));
+        node.shutdown().await;
+    }
 }
 
 #[tokio::test]

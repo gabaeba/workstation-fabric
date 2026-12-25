@@ -141,6 +141,25 @@ async fn only_a_peer_that_knows_the_message_gets_it() {
     }
 }
 
+/// A computer on no network of this device cannot be started from here, and the
+/// answer says so instead of asking for minutes.
+#[tokio::test]
+async fn a_computer_out_of_reach_is_not_said_to_start() {
+    let (a_home, a_id) = new_home("asleep");
+    let (b_home, b_id) = new_home("wakes");
+    let (a, _) = start_kvm(a_home, "asleep", false, &[b_id], &[]).await;
+    let (b, _) = start_kvm(b_home, "wakes", false, &[a_id], &[a.local_addr()]).await;
+    ready(&b, a_id).await;
+    b.set_wol_mac(a_id, [2, 0, 0, 0, 0, 1]).unwrap();
+    let mut events = b.subscribe();
+    a.shutdown().await;
+    wait_for(&mut events, "asleep", is_disconnected(a_id)).await;
+    // All that is known of it is an address of the loopback interface.
+    let asked = b.wake(a_id).await.unwrap_err();
+    assert!(asked.to_string().contains("not on a network"), "{asked}");
+    b.shutdown().await;
+}
+
 /// What a peer types here looks like local input to the OS.
 #[tokio::test]
 async fn input_from_a_peer_is_no_use_of_this_device() {

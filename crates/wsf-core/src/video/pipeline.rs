@@ -158,10 +158,11 @@ pub trait Presenter {
     }
 }
 
-/// The longest stretch of the stream skipped to catch up. A computer that takes
-/// longer for each frame than the time to the next one is always late: it shows
-/// fewer pictures, not none.
-const MOST_SKIPPED: Duration = Duration::from_millis(50);
+/// How far apart in the stream two pictures are at least when the frames between
+/// them are skipped, to catch up. A computer that takes longer for each frame than
+/// the time to the next one is always late: it shows fewer pictures, not none. A
+/// little under three frames at 60 Hz, so about 20 pictures a second.
+const MOST_SKIPPED: Duration = Duration::from_millis(45);
 
 /// What the node plays into. Runs on its own thread.
 pub trait VideoSink: Send {
@@ -217,8 +218,8 @@ where
 }
 
 /// The loop of the viewer's playing thread: decodes every frame in order and
-/// shows it at its time, unless the next one is already due and no more than
-/// [`MOST_SKIPPED`] went by unseen. `start` is the zero of the stream clock. After a decode error it calls `failed` with the
+/// shows it at its time, unless the next one is already due and less than
+/// [`MOST_SKIPPED`] went by since the picture that shows. `start` is the zero of the stream clock. After a decode error it calls `failed` with the
 /// frame number, for [`Receiver::decode_failed`](super::Receiver::decode_failed),
 /// and skips to the next keyframe. Returns when the channel or the window is
 /// closed, or with the presenter's error.
@@ -232,8 +233,8 @@ pub fn play(
     let stats = || stats.lock().unwrap_or_else(|e| e.into_inner());
     let mut broken = false;
     let mut last_shown: Option<Duration> = None;
-    // When the first of the frames skipped one after the other was due.
-    let mut skipping: Option<Duration> = None;
+    // When the picture that shows was due; before one does, the first frame.
+    let mut showing: Option<Duration> = None;
     let mut next: Option<ReadyFrame> = None;
     loop {
         let ready = match next.take() {
@@ -272,17 +273,15 @@ pub fn play(
             std::thread::sleep(early);
         }
         next = frames.try_recv().ok();
-        let too_long =
-            skipping.is_some_and(|since| ready.present_at.saturating_sub(since) >= MOST_SKIPPED);
+        let since = *showing.get_or_insert(ready.present_at);
         if let Some(next) = &next
             && next.present_at <= start.elapsed()
-            && !too_long
+            && ready.present_at.saturating_sub(since) < MOST_SKIPPED
         {
             stats().skipped += 1;
-            skipping.get_or_insert(ready.present_at);
             continue;
         }
-        skipping = None;
+        showing = Some(ready.present_at);
         match sink.present()? {
             Presented::Shown => {}
             Presented::Closed => break,
@@ -573,11 +572,11 @@ mod tests {
     }
 
     /// A computer too slow for the stream always has a newer frame waiting. It
-    /// still shows a picture for every 50 ms that went by.
+    /// still shows a picture whenever 45 ms went by.
     #[test]
     fn a_player_that_is_always_late_still_shows_pictures() {
         let played = play_late(None, 9, Duration::from_millis(20));
-        assert_eq!(played, (vec![30, 70], vec![], 6));
+        assert_eq!(played, (vec![30, 60, 70], vec![], 5));
     }
 
     #[test]

@@ -315,8 +315,11 @@ impl Inner {
     }
 
     /// The peer announced whether it shares its clipboard.
-    pub(super) fn clipboard_offer(self: &Arc<Self>, peer: DeviceId, share: bool) {
+    pub(super) fn clipboard_offer(self: &Arc<Self>, peer: DeviceId, sid: u64, share: bool) {
         let mut st = self.lock();
+        if !st.is_current(peer, sid) {
+            return;
+        }
         if share {
             st.clipboard.offers.insert(peer);
         } else {
@@ -597,13 +600,31 @@ impl Inner {
         state
     }
 
-    /// The content of clip `id`, if it can still be pasted. Blocking.
+    /// The content of clip `id`, if it can still be pasted. Files that were
+    /// copied here may have changed since: then the entry goes on as what they
+    /// are now, or the clipboard would hold something this node does not know
+    /// as its own. Blocking.
     fn kept_clip(&self, id: u32) -> Result<Arc<Content>> {
         let content = self.lock().clipboard.history.content(id);
         let content = content.ok_or_else(|| not_kept(id))?;
-        match unshareable(&content.clip) {
-            Some(problem) => Err(Error::Config(problem.to_string())),
-            None => Ok(content),
+        if let Some(problem) = unshareable(&content.clip) {
+            return Err(Error::Config(problem.to_string()));
+        }
+        if content.clip.files.is_empty() || content.folder.is_some() {
+            return Ok(content);
+        }
+        match About::of(&content.clip) {
+            Some((about, hash)) if hash != content.hash => {
+                let content = Arc::new(Content {
+                    clip: content.clip.clone(),
+                    about,
+                    hash,
+                    folder: None,
+                });
+                self.lock().clipboard.history.changed(id, &content);
+                Ok(content)
+            }
+            _ => Ok(content),
         }
     }
 
@@ -620,7 +641,7 @@ impl Inner {
             self.lock().clipboard.history.raise(id);
             return Ok(());
         }
-        self.share(Copied::again(&content), None);
+        self.share(Copied::of(&content), None);
         Ok(())
     }
 
@@ -661,7 +682,7 @@ impl Inner {
             local.write(&content)?;
             self.lock().clipboard.generation += 1;
         }
-        Ok(self.share(Copied::again(&content), Some(devices)))
+        Ok(self.share(Copied::of(&content), Some(devices)))
     }
 
     /// The node stops: the history goes, and with it every received file.
@@ -945,13 +966,11 @@ struct Copied {
 }
 
 impl Copied {
-    /// A clip of the history as a new copy. Its files may have changed since.
-    /// Blocking.
-    fn again(content: &Content) -> Copied {
-        let about = About::of(&content.clip).map_or(content.about.clone(), |(about, _)| about);
+    /// A clip of the history as a new copy.
+    fn of(content: &Content) -> Copied {
         Copied {
             clip: content.clip.clone(),
-            about,
+            about: content.about.clone(),
             hash: content.hash,
         }
     }
@@ -1187,6 +1206,11 @@ pub(super) async fn receive(
     send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
+    // Before anything is read: up to 32 streams of this size may be open.
+    if !allowed(&inner.lock(), peer) {
+        debug!(peer = %peer.short(), "clipboard text refused: not allowed or paused");
+        return;
+    }
     let read = timeout(inner.timeouts.handshake, recv.read_to_end(MAX_CLIPBOARD)).await;
     let bytes = match read {
         Ok(Ok(bytes)) => bytes,
@@ -1207,6 +1231,10 @@ pub(super) async fn receive(
         debug!(peer = %peer.short(), "dropping clipboard text that is not UTF-8");
         return;
     };
+    if text.is_empty() {
+        debug!(peer = %peer.short(), "dropping empty clipboard text");
+        return;
+    }
     let about = About::arriving(ClipKind::Text, text.len() as u64, []);
     if let Ok(admitted) = inner.admit_clip(peer, about) {
         inner.finish_clip(admitted, Clip::text(text), None).await;

@@ -1366,6 +1366,7 @@
  "this window manager lets no program place another's windows": "このウインドウマネージャーでは、プログラムがほかのプログラムのウインドウを配置できません",
  "timed out": "タイムアウトしました",
  "too large": "大きすぎます",
+ "too many displays of peers": "ほかのデバイスの画面が多すぎます",
  "too many files": "ファイルが多すぎます",
  "too many sounds of peers": "ほかのデバイスの音声が多すぎます",
  "too many streams": "ストリームが多すぎます",

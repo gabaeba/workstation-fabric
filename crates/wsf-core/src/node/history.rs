@@ -196,6 +196,19 @@ impl History {
         });
     }
 
+    /// The files of entry `id` changed: it goes on as `content`, instead of an
+    /// older entry with the same, and nobody has that yet.
+    pub(super) fn changed(&mut self, id: u32, content: &Arc<Content>) {
+        self.list
+            .retain(|e| e.id == id || e.hash != Some(content.hash));
+        if let Some(entry) = self.list.iter_mut().find(|e| e.id == id) {
+            entry.about = content.about.clone();
+            entry.hash = Some(content.hash);
+            entry.content = Some(content.clone());
+            entry.legs.retain(|leg| leg.state.is_running());
+        }
+    }
+
     /// Moves the entry with received files to the top: they stay the peer's.
     pub(super) fn raise(&mut self, id: u32) {
         if let Some(at) = self.list.iter().position(|e| e.id == id) {
@@ -316,11 +329,11 @@ impl History {
         legs.filter(|(_, leg)| leg.state.is_running())
     }
 
-    /// Bytes of files that still arrive.
+    /// Bytes of files that still arrive, without a clip that is stopping.
     pub(super) fn owed(&self) -> u64 {
         let files = |e: &Entry| e.from.is_some() && e.about.kind == ClipKind::Files;
         self.running()
-            .filter(|(entry, _)| files(entry))
+            .filter(|(entry, leg)| files(entry) && leg.stop.borrow().is_none())
             .map(|(e, leg)| (e.about.size).saturating_sub(leg.done.load(Ordering::Relaxed)))
             .fold(0, u64::saturating_add)
     }
@@ -419,6 +432,19 @@ mod tests {
         history.copied(about, hash, Some(Arc::new(content)), None);
         history.trim();
         history.infos()[0].id
+    }
+
+    /// Files that are given up for newer ones need no room any more.
+    #[test]
+    fn a_clip_that_stops_owes_nothing() {
+        let mut history = History::default();
+        let peer = DeviceId([1; 32]);
+        let about = About::arriving(ClipKind::Files, 1000, ["a.bin"]);
+        let (_, way) = history.arriving(peer, about);
+        way.done.store(100, Ordering::Relaxed);
+        assert_eq!(history.owed(), 900);
+        history.stop(Stop::Replaced, |_, _, _| true);
+        assert_eq!(history.owed(), 0);
     }
 
     #[test]

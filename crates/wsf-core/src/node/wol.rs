@@ -42,9 +42,10 @@ fn magic_packet(mac: Mac) -> Vec<u8> {
     packet
 }
 
+/// An interface without a mask, as some VPNs have, is no network with every address.
 fn same_network(ip: Ipv4Addr, own: Ipv4Addr, mask: Ipv4Addr) -> bool {
     let network = |ip: Ipv4Addr| u32::from(ip) & u32::from(mask);
-    network(ip) == network(own)
+    !mask.is_unspecified() && network(ip) == network(own)
 }
 
 /// The broadcast address of the network that this device and `peer` share.
@@ -56,25 +57,29 @@ fn broadcast(peer: Ipv4Addr) -> Option<Ipv4Addr> {
     })
 }
 
-fn send_magic(mac: Mac, addrs: &[SocketAddr]) -> std::io::Result<()> {
+/// Sends the packet to every network that this device and one of `addrs` share. An error if it
+/// went to none.
+fn send_magic(mac: Mac, addrs: &[SocketAddr]) -> Result<()> {
     let networks: std::collections::BTreeSet<Ipv4Addr> = (addrs.iter())
         .filter_map(|a| match a.ip().to_canonical() {
             IpAddr::V4(ip) if !ip.is_loopback() => broadcast(ip),
             _ => None,
         })
         .collect();
-    if networks.is_empty() {
-        return Err(std::io::Error::other(
-            "it is not on a network of this device",
-        ));
-    }
+    let mut sent = Err(Error::Config(
+        "it is not on a network of this device".into(),
+    ));
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.set_broadcast(true)?;
     let packet = magic_packet(mac);
     for network in networks {
-        socket.send_to(&packet, (network, DISCARD))?;
+        match socket.send_to(&packet, (network, DISCARD)) {
+            Ok(_) => sent = Ok(()),
+            Err(e) if sent.is_err() => sent = Err(e.into()),
+            Err(_) => {}
+        }
     }
-    Ok(())
+    sent
 }
 
 impl Node {
@@ -108,15 +113,22 @@ impl Inner {
     /// [`Inner::rouse`] for a peer whose computer may be started without a question.
     pub(super) fn rouse_if_auto(self: &Arc<Self>, peer: DeviceId) {
         if self.lock().trust.get(peer).is_some_and(|p| p.wol_auto) {
-            let _ = self.rouse(peer);
+            // Nobody waits for the answer, and the network of a computer that
+            // was just resumed itself may still come up.
+            let _ = self.rouse_with(peer, true);
         }
     }
 
     /// Starts the computer of a peer that is not connected: asks again until it is, for a few
-    /// minutes.
+    /// minutes. An error if it cannot be asked now.
     pub(super) fn rouse(self: &Arc<Self>, peer: DeviceId) -> Result<()> {
+        self.rouse_with(peer, false)
+    }
+
+    /// `patient`: goes on also when the first packet goes nowhere.
+    fn rouse_with(self: &Arc<Self>, peer: DeviceId, patient: bool) -> Result<()> {
         let (mac, addrs) = {
-            let mut st = self.lock();
+            let st = self.lock();
             if st.closing {
                 return Err(Error::NotConnected(peer));
             }
@@ -126,31 +138,41 @@ impl Inner {
             let known = st.trust.get(peer);
             let known = known.and_then(|p| Some((p.wol_mac?, p.addrs.clone())));
             let known = known.ok_or(Error::NotConnected(peer))?;
-            if !st.rousing.insert(peer) {
+            if st.rousing.contains_key(&peer) {
                 return Ok(());
             }
             known
         };
+        match send_magic(mac, &addrs) {
+            Ok(()) => info!(peer = %peer.short(), "starting its computer"),
+            Err(e) if patient => warn!(peer = %peer.short(), "cannot start its computer yet: {e}"),
+            Err(e) => return Err(e),
+        }
+        let mut st = self.lock();
+        if st.closing || st.rousing.contains_key(&peer) {
+            return Ok(());
+        }
+        self.wake(&st, peer);
         let inner = self.clone();
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
             let start = Instant::now();
-            info!(peer = %peer.short(), "starting its computer");
-            while start.elapsed() < GIVE_UP {
+            loop {
+                sleep(AGAIN).await;
+                {
+                    let mut st = inner.lock();
+                    let here = st.sessions.contains_key(&peer) || !st.trust.contains(peer);
+                    if here || start.elapsed() >= GIVE_UP {
+                        st.rousing.remove(&peer);
+                        return;
+                    }
+                    inner.wake(&st, peer);
+                }
                 if let Err(e) = send_magic(mac, &addrs) {
                     warn!(peer = %peer.short(), "cannot start its computer: {e}");
                 }
-                {
-                    let st = inner.lock();
-                    inner.wake(&st, peer);
-                }
-                sleep(AGAIN).await;
-                let st = inner.lock();
-                if st.closing || st.sessions.contains_key(&peer) || !st.trust.contains(peer) {
-                    break;
-                }
             }
-            inner.lock().rousing.remove(&peer);
         });
+        st.rousing.insert(peer, task.abort_handle());
         Ok(())
     }
 }
@@ -196,5 +218,7 @@ mod tests {
         let mask = Ipv4Addr::new(255, 255, 255, 0);
         assert!(same_network(ip(238), ip(116), mask));
         assert!(!same_network(Ipv4Addr::new(192, 168, 1, 1), ip(116), mask));
+        // An interface without a mask shares no network.
+        assert!(!same_network(ip(238), ip(116), Ipv4Addr::UNSPECIFIED));
     }
 }

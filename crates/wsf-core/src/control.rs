@@ -724,6 +724,8 @@ where
             _ if !greeted => Err("send hello first".to_string()),
             Request::Snapshot => Ok(Reply::Snapshot(Box::new(handler.snapshot()))),
             Request::Run { line } => {
+                // What the command before may still wait for is not this one's.
+                ending = None;
                 let ran = handler.run(line).await;
                 ran.map(|ran| {
                     ending = ran.ending;
@@ -924,8 +926,11 @@ mod tests {
         fn snapshot(&self) -> Snapshot {
             unreachable!("not used by these tests")
         }
-        /// `later <text>` ends with that text, `never` does not end.
+        /// `later <text>` ends with that text, `never` does not end, `bad` fails.
         async fn run(&self, line: String) -> Result<Ran, String> {
+            if line == "bad" {
+                return Err("no such command".into());
+            }
             let ending: Option<Ending> = match line.strip_prefix("later ") {
                 Some(end) => {
                     let end = Ok(end.to_string());
@@ -1060,8 +1065,11 @@ mod tests {
         assert_eq!(ran, "later done", "the reply does not wait");
         assert_eq!(client.wait().await.unwrap(), "done");
         assert_eq!(client.wait().await.unwrap(), "", "it ended once");
-        client.run("status").await.unwrap();
-        assert_eq!(client.wait().await.unwrap(), "");
+        for next in ["status", "bad"] {
+            client.run("later done").await.unwrap();
+            assert_eq!(client.run(next).await.is_err(), next == "bad");
+            assert_eq!(client.wait().await.unwrap(), "", "of the last one alone");
+        }
 
         // Clients that leave while they wait give their places back.
         for _ in 0..=MAX_CLIENTS {

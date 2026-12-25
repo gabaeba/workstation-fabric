@@ -1406,6 +1406,7 @@
  "this window manager lets no program place another's windows": "этот оконный менеджер не даёт программам размещать чужие окна",
  "timed out": "время ожидания истекло",
  "too large": "слишком большой размер",
+ "too many displays of peers": "слишком много экранов других устройств",
  "too many files": "слишком много файлов",
  "too many sounds of peers": "слишком много звуков с других устройств",
  "too many streams": "слишком много потоков",

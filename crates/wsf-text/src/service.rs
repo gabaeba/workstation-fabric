@@ -271,6 +271,7 @@ pub(super) const TEXTS: &[&str] = &[
     msg!("the virtual microphone: {why}"),
     msg!("the virtual microphone is not installed"),
     msg!("too many sounds of peers"),
+    msg!("too many displays of peers"),
     msg!("not playing that sound"),
     msg!("not playing that microphone"),
     msg!("no camera of a peer is used here"),

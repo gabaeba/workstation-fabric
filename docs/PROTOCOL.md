@@ -125,6 +125,9 @@ enum Control {
 enum GoodbyeReason { Shutdown, Revoked }
 ```
 
+`Screens`, `Clipboard` and `Awake` count only on the session that is in use with the peer. On a
+duplicate that lost they are ignored: its end would not take them back.
+
 ### Further streams
 
 Every bidirectional stream opened after the control stream starts with one
@@ -259,6 +262,11 @@ A receiver accepts a request only if this device can inject input, the
 requesting peer has the control permission (`allow_control`, see
 [SECURITY.md](SECURITY.md)) and the receiver is `Local`. Otherwise it answers,
 checked in this order, `Unsupported`, `NotAllowed` or `Busy`.
+
+A peer that leaves and comes back at once sends the new request on another stream than the
+`Stop` of its last episode, so the request can be read first. While that episode still runs,
+the receiver waits up to twice the input silence for its end, which releases what it held,
+and only then checks the request. Another peer is answered at once.
 
 ### Input stream
 
@@ -587,7 +595,7 @@ screens make it ask at once.
 |---|---|---|
 | Display open | 30 s | The viewer waits this long for the answer to a request |
 | Handshake | 5 s | The media connection must arrive this long after `Accepted` |
-| Display silence | 3 s | The viewer ends the stream when no media datagram arrives for this long, and none in the 250 ms after it noticed: after the viewer itself stood still, what arrived meanwhile is read first |
+| Display silence | 3 s | The viewer ends the stream when no media datagram arrives for this long, and none in the 500 ms after it noticed: after the viewer itself stood still, what arrived meanwhile is read first |
 
 ### Media datagrams (source to viewer)
 
@@ -792,9 +800,10 @@ connection, writes `StreamOpen::Clipboard`, then the text as raw UTF-8 bytes,
 and finishes its side. There is no length prefix: the text ends with the
 stream. At most 1 MiB (`MAX_CLIPBOARD`, 1 048 576 bytes) is sent or accepted.
 
-The receiver reads to the end within 5 s. It drops text over 1 MiB, text that
-is not valid UTF-8, and text from a peer that it does not allow, or that the
-active context pauses, at the moment of writing; none of these closes the connection. Then it writes the text to the
+From a peer that it does not allow, or that the active context pauses, the
+receiver reads nothing. Else it reads to the end within 5 s. It drops text over 1 MiB,
+text that is not valid UTF-8, no text at all, and text from a peer that is not allowed
+or paused any more at the moment of writing; none of these closes the connection. Then it writes the text to the
 local clipboard. It finishes its own side of the stream once the text was
 handled, written or dropped, and sends nothing on it. The sender does not wait
 for that.
@@ -1145,7 +1154,11 @@ withdrawn meanwhile, `Cancelled` after a cancel there), gives the file its
 name without replacing anything (the next numbered name if the reserved one
 was taken meanwhile) and answers `Saved`. An offer from a peer without the
 permission is answered `NotAllowed` and leaves nothing on the receiver; while
-the receiver stops, offers are answered `Busy`. Every failure deletes the partial file first,
+the receiver stops, offers are answered `Busy`. A transfer that is cut off because another
+session with the peer took over is offered again there, and the first try leaves nothing on the
+receiver, neither a file nor an entry. Its missing bytes no longer count against the free
+space. If no offer of that name follows within the time of a handshake, the transfer failed
+as `Disconnected`. Every failure deletes the partial file first,
 then the receiver answers `Failed` with the reason, finishes its side and
 stops the sender's side (`stop_sending`). The sender, whose writes then fail,
 reads that last frame for the reason; without one it reports a cancel when the

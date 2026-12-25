@@ -13,7 +13,8 @@ use support::*;
 use tokio::time::{Instant, timeout};
 use wsf_core::kvm::{InjectEvent, Ownership, Side};
 use wsf_core::protocol::{
-    Button, Datagram, InputFrame, InputReply, RejectReason, close, read_frame, write_frame,
+    Button, Datagram, InputFrame, InputReply, RejectReason, StreamOpen, close, read_frame,
+    write_frame,
 };
 use wsf_core::{Capability, ControlRole, Error, Node, NodeEvent};
 
@@ -892,6 +893,66 @@ async fn rejection_reason_reaches_a_raw_client() {
         }
     );
     assert_eq!(b.ownership(), Ownership::Local);
+    b.shutdown().await;
+}
+
+/// A peer that leaves and comes back at once is let in again, although the end
+/// of its episode before travels on another stream. What that one held is let
+/// go first. Without an end it stays the one that controls, and is busy.
+#[tokio::test]
+async fn the_same_peer_comes_back_at_once() {
+    let raw_id = wsf_core::Identity::generate().unwrap();
+    let (b_home, _) = new_home("rcv");
+    let (b, recorder) = start_kvm(b_home, "rcv", true, &[raw_id.id()], &[]).await;
+    b.set_allow(raw_id.id(), Capability::Control, true).unwrap();
+    let raw = raw_endpoint();
+    let (conn, _s, _r, _) = raw_session(&raw, &raw_id, b.local_addr()).await.unwrap();
+    let ask = async |episode| {
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &StreamOpen::Input { episode })
+            .await
+            .unwrap();
+        (send, recv)
+    };
+    let answer = async |recv: &mut quinn::RecvStream| read_frame::<InputReply, _>(recv).await;
+    let press = InputFrame::Key {
+        usage: SHIFT,
+        down: true,
+    };
+    let (mut send, mut recv) = ask(1).await;
+    assert_eq!(answer(&mut recv).await.unwrap(), InputReply::Accepted);
+    for episode in 2..=20 {
+        write_frame(&mut send, &press).await.unwrap();
+        write_frame(&mut send, &InputFrame::Stop).await.unwrap();
+        (send, recv) = ask(episode).await;
+        let reply = answer(&mut recv).await.unwrap();
+        assert_eq!(reply, InputReply::Accepted, "episode {episode}");
+    }
+    let each = [key(SHIFT, true), key(SHIFT, false)];
+    assert_eq!(recorder.actions(), each.repeat(19));
+
+    let (_send, mut second) = ask(21).await;
+    let busy = async {
+        loop {
+            tokio::select! {
+                reply = answer(&mut second) => return reply.unwrap(),
+                () = tokio::time::sleep(timeouts().input_keepalive) => {
+                    write_frame(&mut send, &InputFrame::Keepalive).await.unwrap();
+                }
+            }
+        }
+    };
+    assert_eq!(
+        busy.await,
+        InputReply::Rejected {
+            reason: RejectReason::Busy
+        }
+    );
+    let still = Ownership::ControlledBy {
+        peer: raw_id.id(),
+        episode: 20,
+    };
+    assert_eq!(b.ownership(), still);
     b.shutdown().await;
 }
 

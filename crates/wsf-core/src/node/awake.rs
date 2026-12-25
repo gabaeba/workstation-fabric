@@ -92,9 +92,12 @@ impl Inner {
         *lock(&self.own_input) = Some(Instant::now());
     }
 
-    pub(super) fn on_awake(&self, peer: DeviceId, wake: bool) {
+    pub(super) fn on_awake(&self, peer: DeviceId, sid: u64, wake: bool) {
         let may_wake = {
             let mut st = self.lock();
+            if !st.is_current(peer, sid) {
+                return;
+            }
             let Some((awake, control)) =
                 (st.trust.get(peer)).map(|p| (p.allow_awake, p.allow_control))
             else {

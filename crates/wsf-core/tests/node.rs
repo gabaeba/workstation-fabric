@@ -104,6 +104,58 @@ async fn window_admits_one_concurrent_attempt() {
     }
 }
 
+/// Whoever has a copy of this node's identity, such as a restored home, is not
+/// paired with it, and the window stays open for the peer it is meant for.
+#[tokio::test]
+async fn a_copy_of_its_own_identity_is_no_peer() {
+    let home = temp_home("copied");
+    let own = Identity::load_or_create(&home).unwrap();
+    let b = start_at(home, localhost(), "beta").await;
+    let c = start("gamma").await;
+    let came = async {
+        let raw = raw_endpoint();
+        let conn = raw_connect(&raw, &own, ALPN_PAIR, b.local_addr())
+            .await
+            .unwrap();
+        let end = timeout(WAIT, conn.closed()).await.unwrap();
+        let refused = matches!(&end, quinn::ConnectionError::ApplicationClosed(c)
+            if c.error_code == close::PAIRING_FAILED);
+        assert!(refused, "{end:?}");
+        c.pair_with(b.local_addr()).await.unwrap()
+    };
+    let (pending, other) = tokio::join!(b.accept_pairing(WAIT), came);
+    let (rb, rc) = tokio::join!(pending.unwrap().decide(true), other.decide(true));
+    assert_eq!(rb.unwrap().id, c.id());
+    rc.unwrap();
+    assert_eq!(b.peers().len(), 1);
+    b.shutdown().await;
+    c.shutdown().await;
+}
+
+/// The window closes with whoever waits at it, and when its time is over.
+#[tokio::test]
+async fn a_window_that_nobody_waits_at_closes() {
+    let b = start("beta").await;
+    let c = start("gamma").await;
+    let mut events = b.subscribe();
+    let moment = Duration::from_millis(20);
+    assert!(timeout(moment, b.accept_pairing(WAIT)).await.is_err());
+    for open in [true, false] {
+        let event = events.try_recv().unwrap();
+        assert_eq!(event, NodeEvent::PairingWindow { open });
+    }
+    let err = c.pair_with(b.local_addr()).await.unwrap_err();
+    assert!(matches!(err, Error::PairingClosed), "{err:?}");
+    let over = b.accept_pairing(moment).await.unwrap_err();
+    assert!(matches!(over, Error::Timeout), "{over:?}");
+    let (pb, pc) = tokio::join!(b.accept_pairing(WAIT), c.pair_with(b.local_addr()));
+    // It opens again.
+    let (pb, pc) = (pb.unwrap(), pc.unwrap());
+    assert_eq!(pb.code(), pc.code());
+    b.shutdown().await;
+    c.shutdown().await;
+}
+
 #[tokio::test]
 async fn aborted_attempt_closes_window() {
     let b = start("beta").await;

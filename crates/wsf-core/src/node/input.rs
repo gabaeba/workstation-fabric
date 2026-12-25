@@ -324,7 +324,9 @@ impl Inner {
     /// See [`Node::set_keymap`].
     pub(super) fn set_keymap(&self, id: DeviceId, map: Option<KeyMap>) -> Result<()> {
         let mut st = self.lock();
-        if !st.trust.contains(id) {
+        // What is left of a device from before a new identity can be removed.
+        let left = map.is_none() && st.layout.keymap(id).is_some();
+        if !left && !st.trust.contains(id) {
             return Err(Error::UnknownDevice(id.to_string()));
         }
         st.layout.set_keymap(id, map)
@@ -396,9 +398,12 @@ impl Inner {
         st.kvm.set_peer_screens(peer, Vec::new());
     }
 
-    pub(super) fn peer_screens(&self, peer: DeviceId, screens: Vec<ScreenInfo>) {
+    pub(super) fn peer_screens(&self, peer: DeviceId, sid: u64, screens: Vec<ScreenInfo>) {
         {
             let mut st = self.lock();
+            if !st.is_current(peer, sid) {
+                return;
+            }
             st.peer_screens.insert(peer, screens.clone());
             st.kvm.set_peer_screens(peer, screens.clone());
         }
@@ -886,12 +891,23 @@ pub(super) async fn serve_input(
     let t = inner.timeouts.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (done_tx, done_rx) = oneshot::channel::<()>();
+    // A peer that left and comes back at once: the end of its episode before may
+    // still be on its way through another stream. That one lets go of what it
+    // holds first. It ends within the silence even if its end never comes.
+    let left = inner.once(|st| {
+        let first = matches!(st.ownership, Ownership::ControlledBy { peer: p, .. } if p == peer);
+        st.closing || !(first || st.guests.contains_key(&peer))
+    });
+    let _ = timeout(2 * t.input_silence, left).await;
     let verdict = {
         let mut st = inner.lock();
         let allowed = st.trust.get(peer).is_some_and(|p| p.allow_control);
-        let verdict = st
-            .ownership
-            .accept(peer, episode, allowed, inner.can_inject);
+        let verdict = match st.closing {
+            true => Err(RejectReason::Busy),
+            false => st
+                .ownership
+                .accept(peer, episode, allowed, inner.can_inject),
+        };
         let entry = Episode {
             id: episode,
             tx: EpisodeTx::Receiver(tx.clone()),
@@ -1043,6 +1059,7 @@ pub(super) async fn serve_input(
         }
         inner.refresh_quiet(&mut st);
     }
+    inner.display_ended.notify_waiters();
     info!(peer = %peer.short(), episode, "control ended (controlled): {reason}");
     inner.emit(NodeEvent::ControlEnded {
         id: peer,

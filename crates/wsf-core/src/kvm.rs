@@ -736,6 +736,10 @@ impl Layout {
         let mut file = self.file.clone();
         let views = &mut file.views;
         let old = views.iter().position(|v| v.monitor.same_place(&monitor));
+        if old.is_none() && views.len() >= MAX_VIEWS {
+            // More would be gone after a restart.
+            return Err(crate::Error::Config("too many displays of peers".into()));
+        }
         let slot = match old.map(|i| views.remove(i)) {
             Some(old) => old.slot,
             None => (0..)
@@ -1125,6 +1129,15 @@ mod tests {
         assert!(!layout.unview(&monitor(0, 1000)).unwrap());
         let third = layout.view(b, monitor(0, 1000), target).unwrap();
         assert_ne!(third.slot, second.slot);
+        // As many as a file keeps, and one that takes the place of another.
+        for x in 2..MAX_VIEWS as i32 {
+            assert!(layout.view(a, monitor(-1000 * x, 1000), target).is_ok());
+        }
+        assert_eq!(layout.views().len(), MAX_VIEWS);
+        assert!(layout.view(a, monitor(1, 1000), target).is_err());
+        assert!(layout.view(a, monitor(-2000, 1000), target).is_ok());
+        let stored = Layout::load(&home).unwrap();
+        assert_eq!(stored.views(), layout.views());
         // Unpairing forgets both what it shows and where it sits.
         layout.forget(a).unwrap();
         let stored = Layout::load(&home).unwrap();

@@ -1366,6 +1366,7 @@
  "this window manager lets no program place another's windows": "此窗口管理器不允许程序摆放其他程序的窗口",
  "timed out": "已超时",
  "too large": "过大",
+ "too many displays of peers": "来自其他设备的屏幕过多",
  "too many files": "文件过多",
  "too many sounds of peers": "来自其他设备的声音过多",
  "too many streams": "传输流过多",

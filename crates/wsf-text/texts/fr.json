@@ -1386,6 +1386,7 @@
  "this window manager lets no program place another's windows": "ce gestionnaire de fenêtres ne laisse aucun programme placer les fenêtres d’un autre",
  "timed out": "délai dépassé",
  "too large": "trop volumineux",
+ "too many displays of peers": "trop d’écrans d’autres appareils",
  "too many files": "trop de fichiers",
  "too many sounds of peers": "trop de sources audio d’autres appareils",
  "too many streams": "trop de flux",

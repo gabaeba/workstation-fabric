@@ -3570,10 +3570,26 @@ Where there was a choice:
 1. **A silence is the peer's, not one's own.** Reading what waits before looking at the
    clock was not enough: after the whole process stood still, the timer fires before the
    datagrams of that time reach the task. So the input stream counts its own keepalive
-   ticks without a word, and a viewer listens 250 ms longer once the 3 s have passed. A
-   dead network is noticed as before on the input stream, and 250 ms later for a display.
+   ticks without a word, and a viewer listens 500 ms longer once the 3 s have passed. A
+   dead network is noticed as before on the input stream, and 500 ms later for a display.
    Rejected: reading the queue strictly before the timer on the input stream, since a peer
    that floods it could then keep the suppression lease from being renewed.
-2. **A viewer that is always late shows a picture for every 50 ms of the stream.** Bounded by
-   the stream's clock and not by a number of frames, so that it is 20 pictures a second
-   at any refresh rate, and a burst after a pause is still caught up with.
+2. **A viewer that is always late shows a picture once 45 ms of the stream have passed since
+   the last one it showed.** Bounded by the stream's clock and not by a number of frames, so
+   that it is about 20 pictures a second at any refresh rate, and a burst after a pause is
+   still caught up with.
+3. **A request for control waits for the end of the same peer's last episode**, at most twice
+   the input silence. Taking the new one as a word to end the old one would be quicker, but
+   what was still on its way there would be lost, and a key could be let go after it was
+   pressed again. Another peer is refused at once, as before.
+4. **A try that another session took over leaves no entry if the file comes again**, for files
+   as for clips (D77). The list shows a file once, with how it ended. The receiver waits as
+   long as a handshake may take for the second offer. Without one the try failed: a peer that
+   crashed and came back also takes over its old session, and it does not know the file any
+   more.
+5. **An entry whose file changed goes on as the file is now**, with its number, and nobody
+   counts as having it. The clipboard then holds content that this node knows as its own.
+6. **The first wake-on-LAN packet is sent before the answer.** If it goes to no network, the
+   command fails, and nothing asks again for three minutes. Where the service itself wakes a
+   computer nobody waits for the answer, and it goes on asking: its own network may still
+   come up. An interface without a mask counts as no network.

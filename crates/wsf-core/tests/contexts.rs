@@ -390,6 +390,35 @@ async fn a_failing_item_is_reported_and_the_rest_stays_applied() {
     b.shutdown().await;
 }
 
+/// A new identity forgets the paired devices but not `layout.json`: a switch
+/// takes away what it still says about them.
+#[tokio::test]
+async fn a_switch_removes_what_is_left_of_a_forgotten_device() {
+    let (a_home, gone) = (temp_home("ctx-forgotten"), DeviceId([9; 32]));
+    let left = Setup {
+        keys: vec![wsf_core::kvm::PeerKeys {
+            peer: gone,
+            map: preset(),
+        }],
+        ..placed(gone, Side::Left)
+    };
+    write_layout(&a_home, &left);
+    let id = ContextId([4; 16]);
+    write_contexts(&a_home, &[context(id, "Solo", &[], Setup::default())], None);
+    let a = start_at(a_home, localhost(), "ctx-forgotten").await;
+    assert_eq!(a.keymap(gone), Some(preset()));
+    let report = a.switch_context(id).await.unwrap();
+    no_errors(outcome(&report, a.id()));
+    assert_eq!((a.keymap(gone), placement(&a, gone)), (None, None));
+    // Nothing new is kept for a device that is not paired.
+    let refused = a.set_keymap(gone, Some(preset())).unwrap_err();
+    assert!(
+        matches!(refused, wsf_core::Error::UnknownDevice(_)),
+        "{refused:?}"
+    );
+    a.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_view_the_source_refuses_shows_as_refused_in_the_context() {
     let ((a_home, a_id), (b_home, b_id)) = homes("ctx-refused");

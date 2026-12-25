@@ -38,7 +38,7 @@ const PLAY_QUEUE: usize = 32;
 /// How much longer a viewer listens before it takes a silence for the end: if
 /// this computer stood still, what arrived meanwhile is still on its way to the
 /// task when its timer fires.
-const SECOND_THOUGHT: Duration = Duration::from_millis(250);
+const SECOND_THOUGHT: Duration = Duration::from_millis(500);
 /// Shorter waits sleep: more precise than a condition variable on Windows.
 const SHORT_WAIT: Duration = Duration::from_millis(2);
 /// Plenty for one person in front of a camera at 1080p.

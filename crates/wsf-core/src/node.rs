@@ -23,7 +23,7 @@ mod wol;
 
 pub use wol::{WolStatus, format_mac, parse_mac};
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::future::Future;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -434,8 +434,8 @@ struct State {
     live: HashMap<u64, (DeviceId, quinn::Connection)>,
     supervisors: HashMap<DeviceId, (Arc<Notify>, JoinHandle<()>)>,
     discovered: HashMap<DeviceId, DiscoveredPeer>,
-    /// Peers whose computers are being started.
-    rousing: HashSet<DeviceId>,
+    /// Peers whose computers are being started, and the tasks that ask again.
+    rousing: HashMap<DeviceId, tokio::task::AbortHandle>,
     window: Window,
     window_generation: u64,
     closing: bool,
@@ -487,6 +487,11 @@ impl State {
             .filter(|(p, _)| *p == peer)
             .map(|(_, c)| c.clone())
             .collect()
+    }
+
+    /// Whether session `sid` is the one used with `peer`, and not a duplicate.
+    fn is_current(&self, peer: DeviceId, sid: u64) -> bool {
+        self.sessions.get(&peer).is_some_and(|s| s.sid == sid)
     }
 }
 
@@ -640,7 +645,7 @@ impl Node {
                 live: HashMap::new(),
                 supervisors: HashMap::new(),
                 discovered: HashMap::new(),
-                rousing: HashSet::new(),
+                rousing: HashMap::new(),
                 window: Window::Closed,
                 window_generation: 0,
                 closing: false,
@@ -844,8 +849,9 @@ impl Node {
 
     /// Opens the pairing window for `window`. It admits exactly one pairing
     /// attempt; this resolves when that attempt reaches the code comparison.
+    /// Dropping the future before an attempt came closes the window.
     pub async fn accept_pairing(&self, window: Duration) -> Result<PendingPairing> {
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         let generation = {
             let mut st = self.inner.lock();
             if !matches!(st.window, Window::Closed) {
@@ -859,24 +865,18 @@ impl Node {
             st.window_generation
         };
         self.inner.window_changed(true);
-        let weak = Arc::downgrade(&self.inner);
-        self.inner.rt.spawn(async move {
-            sleep(window).await;
-            let Some(inner) = weak.upgrade() else { return };
-            let expired = {
-                let mut st = inner.lock();
-                let expired =
-                    matches!(st.window, Window::Open { generation: g, .. } if g == generation);
-                if expired {
-                    st.window = Window::Closed;
-                }
-                expired
-            };
-            if expired {
-                inner.window_changed(false);
-            }
-        });
-        rx.await.unwrap_or(Err(Error::Timeout))
+        let open = OpenWindow {
+            inner: &self.inner,
+            generation,
+        };
+        let came = timeout(window, &mut rx).await;
+        // An attempt that took the window in time goes on.
+        drop(open);
+        match came {
+            Ok(came) => came,
+            Err(_) => rx.await,
+        }
+        .unwrap_or(Err(Error::Timeout))
     }
 
     /// Removes a peer from the trust store. An open session gets
@@ -1010,6 +1010,9 @@ impl Node {
             for (_, (_, task)) in st.supervisors.drain() {
                 task.abort();
             }
+            for (_, task) in st.rousing.drain() {
+                task.abort();
+            }
             st.window = Window::Closed;
             st.sessions.drain().map(|(_, s)| s).collect()
         };
@@ -1058,6 +1061,9 @@ impl Node {
         for (_, (_, task)) in st.supervisors.drain() {
             task.abort();
         }
+        for (_, task) in st.rousing.drain() {
+            task.abort();
+        }
         drop(st);
         if let Some(d) = lock(&self.inner.discovery).take() {
             d.shutdown();
@@ -1069,6 +1075,23 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Closes the pairing window when it drops, unless an attempt took it.
+struct OpenWindow<'a> {
+    inner: &'a Inner,
+    generation: u64,
+}
+
+impl Drop for OpenWindow<'_> {
+    fn drop(&mut self) {
+        let mut st = self.inner.lock();
+        if matches!(st.window, Window::Open { generation, .. } if generation == self.generation) {
+            st.window = Window::Closed;
+            drop(st);
+            self.inner.window_changed(false);
+        }
     }
 }
 
@@ -1449,6 +1472,12 @@ impl Inner {
     /// Responder side of an incoming pairing connection. The window is
     /// consumed before any pairing message is sent.
     async fn respond_pairing(self: Arc<Self>, conn: quinn::Connection, peer: DeviceId) {
+        // As `pair_with` refuses it. The window stays open for the real peer.
+        if peer == self.identity.id() {
+            debug!("pairing refused: the other side has this device's identity");
+            conn.close(close::PAIRING_FAILED, b"");
+            return;
+        }
         let (responder, abandoned) = {
             let mut st = self.lock();
             match std::mem::replace(&mut st.window, Window::Busy) {
@@ -1872,9 +1901,13 @@ async fn run_session(
                 session.conn.close(close::DONE, b"");
                 break "unpaired by peer".to_string();
             }
-            Ok(Control::Screens { screens }) => inner.peer_screens(peer, valid_screens(screens)),
-            Ok(Control::Clipboard { share }) => inner.clipboard_offer(peer, share),
-            Ok(Control::Awake { wake }) => inner.on_awake(peer, wake),
+            // These three count on the peer's current session alone: a duplicate
+            // that lost may still deliver some, and nothing would take them back.
+            Ok(Control::Screens { screens }) => {
+                inner.peer_screens(peer, session.sid, valid_screens(screens));
+            }
+            Ok(Control::Clipboard { share }) => inner.clipboard_offer(peer, session.sid, share),
+            Ok(Control::Awake { wake }) => inner.on_awake(peer, session.sid, wake),
             Ok(Control::Goodbye {
                 reason: GoodbyeReason::Shutdown,
             }) => {
@@ -1903,7 +1936,7 @@ async fn run_session(
     let active = {
         let mut st = inner.lock();
         st.live.remove(&session.sid);
-        let active = st.sessions.get(&peer).is_some_and(|s| s.sid == session.sid);
+        let active = st.is_current(peer, session.sid);
         if active {
             st.sessions.remove(&peer);
             st.peer_screens.remove(&peer);

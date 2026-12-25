@@ -67,6 +67,20 @@ publish a version without a section in this file.
   that sent a pointer position far outside could end its control or click on the wrong monitor.
 - A sound output that changed its format while it played, as a headset that turns its
   microphone on, could play a moment of garbled sound.
+- Moving the pointer off another computer and right back onto it could be refused as busy.
+- A file that was cut off because both computers connected at the same moment, and then
+  arrived, was also listed as failed. If the disk was nearly full, it could be refused.
+- After you copied an entry with a file that had changed since again, it could be sent a
+  second time, and **Copy here** could send it to the other computers.
+- An older version that sent an empty clipboard emptied this one's.
+- Interrupting `accept` left the pairing window open, and another try was refused until it
+  closed by itself. A computer with a copy of this one's identity can no longer be paired.
+- After a new identity, switching to a context failed to remove the key maps of the
+  computers that were paired before.
+- A 17th display was shown but gone after a restart of the background service. It is now
+  refused with the reason.
+- **Wake** said that it sent its packet to a computer that no network here reaches. It now
+  says that it is not on a network of this one.
 
 ## [0.6.0] - 2026-12-23
 
