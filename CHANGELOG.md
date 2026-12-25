@@ -81,6 +81,20 @@ publish a version without a section in this file.
   refused with the reason.
 - **Wake** said that it sent its packet to a computer that no network here reaches. It now
   says that it is not on a network of this one.
+- Long texts with Windows line ends lost their end when they were copied: on Windows from
+  about half a million characters on, and on Linux also in other forms. What fits into 1 MiB
+  now arrives whole, and what does not is refused with the reason.
+- Pause pressed on the controlling computer switched Num Lock on a controlled Windows PC, and
+  Num Lock did nothing there. Alt+PrintScreen and Ctrl+Break stayed on a controlling Windows
+  PC, and media keys of some keyboards typed letters.
+- A stream could begin with a picture that viewers had to drop, if the encoder wrote only
+  some of its parameter sets into it.
+- On Linux with Wayland, moving the pointer between two monitors that both show the other
+  computer ended control, or left the pointer there beside where it was here.
+- HTML from pages that bring the marks of a copied part themselves was pasted with parts of
+  the page around it.
+- A viewer whose window was minimized could stop, and damaged video of a peer is refused in
+  more cases.
 
 ## [0.6.0] - 2026-12-23
 

@@ -45,15 +45,11 @@ pub fn html_to_cf(html: &str) -> Vec<u8> {
         let end = start + lower[start..].rfind("</body")?;
         Some(start..end)
     });
-    let page = match body {
-        Some(body) => format!(
-            "{}{START_MARK}{}{END_MARK}{}",
-            &html[..body.start],
-            &html[body.clone()],
-            &html[body.end..]
-        ),
-        None => format!("<html><body>\r\n{START_MARK}{html}{END_MARK}\r\n</body></html>"),
+    let (ahead, copied, behind) = match body {
+        Some(body) => (&html[..body.start], &html[body.clone()], &html[body.end..]),
+        None => ("<html><body>\r\n", html, "\r\n</body></html>"),
     };
+    let page = format!("{ahead}{START_MARK}{copied}{END_MARK}{behind}");
     let header = |html: usize, end: usize, start: usize, stop: usize| {
         format!(
             "Version:0.9\r\nStartHTML:{html:010}\r\nEndHTML:{end:010}\r\n\
@@ -61,9 +57,9 @@ pub fn html_to_cf(html: &str) -> Vec<u8> {
         )
     };
     let before = header(0, 0, 0, 0).len();
-    let inside = |mark| before + page.find(mark).expect("just added");
-    let start = inside(START_MARK) + START_MARK.len();
-    let stop = before + page.rfind(END_MARK).expect("just added");
+    // Counted, not searched for: the page may bring such marks itself.
+    let start = before + ahead.len() + START_MARK.len();
+    let stop = start + copied.len();
     let mut data = header(before, before + page.len(), start, stop);
     data.push_str(&page);
     data.push('\0');
@@ -91,7 +87,8 @@ pub fn paths_from_drop(data: &[u8], max: usize) -> Option<Vec<Vec<u16>>> {
         let bytes = data.get(at..at + 4)?;
         Some(u32::from_le_bytes(bytes.try_into().ok()?))
     };
-    let list = data.get(number(0)? as usize..)?;
+    let at = number(0).filter(|&at| at as usize >= DROP_HEADER)?;
+    let list = data.get(at as usize..)?;
     let wide = number(16)? != 0;
     let units: Vec<u16> = match wide {
         true => {
@@ -232,6 +229,12 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(end, data.len() - 1);
+        // Marks that the page or the fragment brings are not the ones put in.
+        let marked = "<html><head><!--StartFragment--></head><body><b>a</b></body></html>";
+        let data = html_to_cf(marked);
+        assert_eq!(html_from_cf(&data).as_deref(), Some("<b>a</b>"));
+        let inner = "a<!--EndFragment-->b<!--StartFragment-->c";
+        assert_eq!(html_from_cf(&html_to_cf(inner)).as_deref(), Some(inner));
     }
 
     #[test]
@@ -249,7 +252,7 @@ mod tests {
             paths_from_drop(&old, 9).unwrap(),
             [wide("C:\\x.txt"), wide("D:\\y")]
         );
-        // No end, an offset behind the end, and too short.
+        // No end, an offset behind the end or inside the header, and too short.
         assert_eq!(
             paths_from_drop(&data[..data.len() - 5], 9).unwrap().len(),
             2
@@ -257,6 +260,9 @@ mod tests {
         let mut bad = data.clone();
         bad[3] = 0xff;
         assert_eq!(paths_from_drop(&bad, 9), None);
+        let mut inside = data.clone();
+        inside[0] = 4;
+        assert_eq!(paths_from_drop(&inside, 9), None);
         assert_eq!(paths_from_drop(&data[..10], 9), None);
         assert_eq!(paths_from_drop(b"", 9), None);
     }

@@ -50,8 +50,17 @@ pub fn to_rgb(color: Color) -> [[f32; 4]; 3] {
     ]
 }
 
-/// The largest area with the picture's aspect ratio, centred in the target.
+/// The largest area with the picture's aspect ratio, centred in the target. An
+/// empty one if there is no picture, or no target: a window that is minimized.
 pub fn fit(picture: &Area, width: u32, height: u32) -> Area {
+    if [picture.width, picture.height, width, height].contains(&0) {
+        return Area {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
     let [w, h, tw, th] = [picture.width, picture.height, width, height].map(u64::from);
     let (w, h) = if w * th >= h * tw {
         (width, ((h * tw + w / 2) / w).max(1) as u32)
@@ -141,6 +150,11 @@ mod tests {
             ((3, 1), (10, 10), area(0, 3, 10, 3)),
             // Never less than a pixel.
             ((1, 1000), (1000, 1), area(499, 0, 1, 1)),
+            // Nothing in a minimized window, and nothing of no picture.
+            ((1920, 1080), (0, 0), area(0, 0, 0, 0)),
+            ((1920, 1080), (0, 100), area(0, 0, 0, 0)),
+            ((0, 0), (100, 100), area(0, 0, 0, 0)),
+            ((0, 1080), (100, 100), area(0, 0, 0, 0)),
         ];
         for ((w, h), (tw, th), expected) in cases {
             assert_eq!(

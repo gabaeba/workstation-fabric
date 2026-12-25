@@ -230,6 +230,14 @@ impl Stream {
             }
             self.fill_gap(&sps, first.frame_num)?;
             self.check_frame_num(first.frame_num)?;
+            // Each reference frame of a progressive stream has another number than
+            // the one before (7.4.3), also if that one is kept for long.
+            if first.nal_ref_idc != 0
+                && sps.max_num_ref_frames > 0
+                && first.frame_num == self.prev_ref_frame_num
+            {
+                return Err(damage("two reference frames in a row with one frame_num"));
+            }
         }
         let counted = Counted {
             idr: first.idr,
@@ -1007,7 +1015,8 @@ mod tests {
         let unit = |head: &Head| head.write(&seq, &pic).0;
         let sets = || vec![seq.sps(), pic.pps()];
         let with_sets = |units: Vec<Vec<u8>>| annex_b(&[sets(), units].concat());
-        let after_idr = |frame: Vec<u8>| vec![with_sets(vec![unit(&idr)]), frame];
+        let after_idr_of = |idr: &Head, frame| vec![with_sets(vec![unit(idr)]), frame];
+        let after_idr = |frame: Vec<u8>| after_idr_of(&idr, frame);
         let after_p1 = |frame: Vec<u8>| {
             vec![
                 with_sets(vec![unit(&idr)]),
@@ -1115,6 +1124,10 @@ mod tests {
             marking: Marking::Idr { long_term: true },
             ..idr.clone()
         };
+        cases.push((
+            after_idr_of(&long, annex_b(&[unit(&Head::p(0))])),
+            "two reference frames in a row with one frame_num",
+        ));
         let one_frame = |head: &Head| head.write(&one, &pic).0;
         cases.push((
             vec![

@@ -38,7 +38,7 @@ use super::decode::pair;
 use super::gpu::{Gpu, outputs};
 use super::mf::{MediaFoundation, bytes};
 use super::viewer::SIZES;
-use crate::bitstream::has_parameter_sets;
+use crate::bitstream::{has_parameter_sets, with_parameter_sets};
 use crate::macos_state::bitrate_changed;
 
 /// An encoder that takes longer for one picture waits for more of them.
@@ -250,7 +250,7 @@ impl MfEncoder {
         }
         let mut data = bytes(&output)?;
         if keyframe && !has_parameter_sets(&data, self.codec) {
-            data.splice(0..0, self.parameter_sets()?);
+            data = with_parameter_sets(&self.parameter_sets()?, &data, self.codec);
         }
         Ok((data, keyframe))
     }

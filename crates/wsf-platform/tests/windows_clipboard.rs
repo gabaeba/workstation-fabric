@@ -18,13 +18,14 @@ fn main() {
     // Everything below reaches the clipboard of the process's station.
     station::assert_in(&station);
     tests::text_with_its_formats_comes_back();
+    tests::long_text_is_whole_or_too_long();
     tests::an_image_comes_back_and_programs_get_a_bitmap();
     tests::files_come_back_as_a_copy();
     tests::a_bitmap_of_another_program_becomes_a_png();
     tests::private_content_reads_as_nothing();
     station::assert_in(&station);
     drop(lock);
-    println!("the clipboard of a private window station: 5 checks ok");
+    println!("the clipboard of a private window station: 6 checks ok");
 }
 
 #[cfg(windows)]
@@ -105,6 +106,7 @@ mod tests {
     use windows::core::HSTRING;
     use wsf_core::Clipboard;
     use wsf_core::clip::{Clip, Pixels, decode_png, encode_png};
+    use wsf_core::protocol::MAX_CLIPBOARD;
 
     const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
@@ -173,6 +175,34 @@ mod tests {
             ..Clip::text("é 日本")
         };
         round_trip(&mut *clipboard, &formatted);
+    }
+
+    /// The limit counts the text in the end, not the UTF-16 with CRLF that is on
+    /// the clipboard: what fits comes whole, and what does not is over the limit.
+    pub fn long_text_is_whole_or_too_long() {
+        let mut clipboard = wsf_platform::clipboard().unwrap();
+        let mut read = |text: &str| {
+            let units: Vec<u8> = (text.encode_utf16().chain([0]))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            set(&[(CF_UNICODETEXT, &units)]);
+            clipboard.read().unwrap().unwrap().text.unwrap()
+        };
+        let face = "\u{1F600}";
+        for fits in [
+            "x\r\n".repeat(MAX_CLIPBOARD / 2),
+            "\r\n".repeat(MAX_CLIPBOARD),
+            "x\r\n".repeat(MAX_CLIPBOARD / 3) + "a" + face,
+        ] {
+            assert!(read(&fits) == fits.replace("\r\n", "\n"));
+        }
+        for too_long in [
+            "hello\r\n".repeat(300_000),
+            "\r\n".repeat(MAX_CLIPBOARD + 1),
+            face.repeat(MAX_CLIPBOARD),
+        ] {
+            assert!(read(&too_long).len() > MAX_CLIPBOARD);
+        }
     }
 
     pub fn an_image_comes_back_and_programs_get_a_bitmap() {

@@ -61,15 +61,48 @@ pub fn annex_b(parameter_sets: &[&[u8]], data: &[u8], length_size: usize) -> Res
 /// picture.
 pub fn has_parameter_sets(unit: &[u8], codec: Codec) -> bool {
     let starts = unit.windows(4).filter(|w| w[..3] == [0, 0, 1]);
-    // The sequence and the picture parameter set, and the types of slices.
-    let (kind, sets, slices): (fn(u8) -> u8, _, _) = match codec {
-        Codec::H264 => (|nal| nal & 31, [7, 8], 1..=5),
-        Codec::Hevc => (|nal| nal >> 1 & 63, [33, 34], 0..=31),
-        Codec::Av1 | Codec::Synthetic => return false,
+    let Some((kind, sets)) = kinds(codec) else {
+        return false;
+    };
+    let slices = match codec {
+        Codec::H264 => 1..=5,
+        _ => 0..=31,
     };
     let kinds = starts.map(|start| kind(start[3]));
     let before: Vec<u8> = kinds.take_while(|kind| !slices.contains(kind)).collect();
     sets.iter().all(|set| before.contains(set))
+}
+
+/// The type of a unit from its first byte, and the types of the parameter sets.
+type Kinds = (fn(u8) -> u8, &'static [u8]);
+
+/// How to tell the units of a codec apart. Its parameter sets are those of the sequence and
+/// the picture, and for HEVC of the video.
+fn kinds(codec: Codec) -> Option<Kinds> {
+    match codec {
+        Codec::H264 => Some((|nal| nal & 31, &[7, 8])),
+        Codec::Hevc => Some((|nal| nal >> 1 & 63, &[32, 33, 34])),
+        Codec::Av1 | Codec::Synthetic => None,
+    }
+}
+
+/// An access unit in Annex B with `sets`, all parameter sets behind their start
+/// codes, in front. They take the place of those it has, since an encoder may
+/// write only some, and [`split`] takes one of each kind.
+pub fn with_parameter_sets(sets: &[u8], unit: &[u8], codec: Codec) -> Vec<u8> {
+    let is_start = |at: &usize| unit[*at..].starts_with(&[0, 0, 1]);
+    let starts: Vec<usize> = (0..unit.len()).filter(is_start).collect();
+    let mut whole = sets.to_vec();
+    for (n, &at) in starts.iter().enumerate() {
+        let nal = &unit[at..starts.get(n + 1).copied().unwrap_or(unit.len())];
+        let is_set = kinds(codec)
+            .zip(nal.get(3))
+            .is_some_and(|((kind, sets), first)| sets.contains(&kind(*first)));
+        if !is_set {
+            whole.extend_from_slice(nal);
+        }
+    }
+    whole
 }
 
 /// An access unit in the format of MP4 files: what [`annex_b`] takes with
@@ -97,13 +130,12 @@ impl Split<'_> {
 /// parameter sets and the rest. The inverse of [`annex_b`].
 pub fn split(unit: &[u8], codec: Codec) -> Result<Split<'_>> {
     let malformed = |what: &str| Error::Video(format!("encoded frame with {what}"));
-    // The type of a unit from its first byte, the types of the parameter
-    // sets (sequence and picture, and for HEVC video), and those of slices
-    // that need no earlier picture.
-    let (kind, needed, intra): (fn(u8) -> u8, &[u8], _) = match codec {
-        Codec::H264 => (|nal| nal & 31, &[7, 8], 5..=5),
-        Codec::Hevc => (|nal| nal >> 1 & 63, &[32, 33, 34], 16..=23),
-        Codec::Av1 | Codec::Synthetic => return Err(malformed("a codec without NAL units")),
+    let (kind, needed) = kinds(codec).ok_or_else(|| malformed("a codec without NAL units"))?;
+    // The types of slices that need no earlier picture, and the bytes of a
+    // unit's header.
+    let (intra, header) = match codec {
+        Codec::H264 => (5..=5, 1),
+        _ => (16..=23, 2),
     };
     // Zero bytes may come before the first start code.
     let first = unit.iter().position(|&byte| byte != 0);
@@ -130,6 +162,9 @@ pub fn split(unit: &[u8], codec: Codec) -> Result<Split<'_>> {
         let nal = &nal[..end];
         if nal.is_empty() {
             return Err(malformed("an empty unit"));
+        }
+        if nal.len() < header {
+            return Err(malformed("a unit without its header"));
         }
         if count > MAX_UNITS {
             return Err(malformed(&format!("more than {MAX_UNITS} units")));
@@ -194,19 +229,26 @@ mod tests {
 
     #[test]
     fn keyframes_without_parameter_sets_are_noticed() {
-        // Delimiter, sequence and picture parameter sets, slice.
-        let h264 = [&[9, 16][..], &[0x67, 100], &[0x68, 1], &[0x65, 0xb8]];
-        let hevc: [&[u8]; 4] = [&[0x46, 1], &[0x42, 1], &[0x44, 1], &[0x26, 1]];
+        // Delimiter, parameter sets (sequence and picture, for HEVC the video
+        // one first), slice.
+        let h264: &[&[u8]] = &[&[9, 16], &[0x67, 100], &[0x68, 1], &[0x65, 0xb8]];
+        let hevc: &[&[u8]] = &[&[0x46, 1], &[0x40, 1], &[0x42, 1], &[0x44, 1], &[0x26, 1]];
         for (codec, units) in [(Codec::H264, h264), (Codec::Hevc, hevc)] {
-            let unit = |units: &[&[u8]]| units.join(&START_CODE[..]);
-            let whole = [&START_CODE[..], &unit(&units)].concat();
-            assert!(has_parameter_sets(&whole, codec), "{codec:?}");
-            let bare = [&START_CODE[..], &unit(&[units[0], units[3]])].concat();
-            assert!(!has_parameter_sets(&bare, codec), "{codec:?}");
-            let half = [&START_CODE[..], &unit(&[units[1], units[3]])].concat();
-            assert!(!has_parameter_sets(&half, codec), "{codec:?}");
-            let late = [&START_CODE[..], &unit(&[units[3], units[1]])].concat();
-            assert!(!has_parameter_sets(&late, codec), "{codec:?}");
+            let has = |units: &[&[u8]]| {
+                let unit = [&START_CODE[..], &units.join(&START_CODE[..])].concat();
+                has_parameter_sets(&unit, codec)
+            };
+            assert!(has(units), "{codec:?}");
+            // Each of them is needed.
+            let slice = units.len() - 1;
+            for left_out in 1..slice {
+                let mut some = units.to_vec();
+                some.remove(left_out);
+                assert!(!has(&some), "{codec:?} without {left_out}");
+            }
+            let mut late = units.to_vec();
+            late.swap(1, slice);
+            assert!(!has(&late), "{codec:?}");
         }
     }
 
@@ -290,6 +332,42 @@ mod tests {
         // A frame without parameter sets keeps the format.
         let frame = annex_b(&[], &lengths(&others), 4).unwrap();
         assert!(!super::split(&frame, codec).unwrap().new_format(&other));
+    }
+
+    /// An encoder that leaves out some of the sets, or all, or none: with those it
+    /// keeps apart every keyframe can be decoded.
+    #[test]
+    fn parameter_sets_take_the_place_of_those_that_are_there() {
+        for (codec, sets, others) in access_units() {
+            let unit = |units: &[&[u8]]| {
+                let units = units.iter().map(|unit| [&START_CODE[..], unit].concat());
+                units.collect::<Vec<_>>().concat()
+            };
+            let whole = [&sets[..], &others].concat();
+            for kept in 0..=sets.len() {
+                let some = [&sets[sets.len() - kept..], &others].concat();
+                let made = with_parameter_sets(&unit(&sets), &unit(&some), codec);
+                assert!(has_parameter_sets(&made, codec), "{codec:?} {kept}");
+                let expected = unit(&whole);
+                assert_eq!(
+                    split(&made, codec).unwrap(),
+                    split(&expected, codec).unwrap()
+                );
+            }
+        }
+    }
+
+    /// The header of a unit has one byte in H.264 and two in HEVC.
+    #[test]
+    fn a_unit_needs_its_whole_header() {
+        for (codec, short, whole) in [
+            (Codec::H264, &[][..], &[0x41][..]),
+            (Codec::Hevc, &[0x26], &[0x26, 1]),
+        ] {
+            let unit = |nal: &[u8]| [&START_CODE[..], nal].concat();
+            assert!(split(&unit(short), codec).is_err(), "{codec:?}");
+            assert!(split(&unit(whole), codec).is_ok(), "{codec:?}");
+        }
     }
 
     #[test]

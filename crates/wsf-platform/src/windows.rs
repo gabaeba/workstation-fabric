@@ -51,8 +51,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
-    VIRTUAL_KEY, VK_DECIMAL, VK_LBUTTON, VK_MBUTTON, VK_NUMPAD0, VK_NUMPAD1, VK_RBUTTON, VK_RSHIFT,
-    VK_XBUTTON1, VK_XBUTTON2,
+    VIRTUAL_KEY, VK_DECIMAL, VK_LBUTTON, VK_MBUTTON, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD1, VK_PAUSE,
+    VK_RBUTTON, VK_RSHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, GetSystemMetrics, HC_ACTION, IsWindowVisible, KBDLLHOOKSTRUCT,
@@ -415,32 +415,7 @@ impl InputInjector for WindowsInjector {
 /// Makes one event on the desktop that has the input, if this process may.
 fn inject(event: &InjectEvent) -> Result<()> {
     let inputs: Vec<INPUT> = match *event {
-        // Media keys by their virtual key, as keyboards send them.
-        InjectEvent::Key { usage, down } if let Some(vk) = media_vk(usage) => {
-            let mut flags = KEYEVENTF_EXTENDEDKEY;
-            if !down {
-                flags |= KEYEVENTF_KEYUP;
-            }
-            vec![keyboard(vk, 0, flags)]
-        }
-        InjectEvent::Key { usage, .. } if keymap::is_function(usage) => {
-            tracing::debug!("Mac function {usage:#x} skipped: Windows has none");
-            return Ok(());
-        }
-        InjectEvent::Key { usage, down } => {
-            let native = keymap::hid_to_windows(usage).ok_or_else(|| {
-                Error::Injection(format!("no Windows scan code for HID usage {usage:#x}"))
-            })?;
-            let (scan, extended) = scan_parts(native);
-            let mut flags = KEYEVENTF_SCANCODE;
-            if extended {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            if !down {
-                flags |= KEYEVENTF_KEYUP;
-            }
-            vec![keyboard(0, scan, flags)]
-        }
+        InjectEvent::Key { usage, down } => key_input(usage, down)?.into_iter().collect(),
         InjectEvent::Button { button, down } => {
             let (flags, data) = button_flags(button, down);
             vec![mouse(0, 0, data, flags)]
@@ -476,6 +451,28 @@ fn inject(event: &InjectEvent) -> Result<()> {
     send(&inputs)
 }
 
+/// A key's event; `None` for a Mac function that Windows does not have.
+fn key_input(usage: u16, down: bool) -> Result<Option<INPUT>> {
+    let (vk, scan, mut flags) = if let Some(key) = virtual_key(usage) {
+        key
+    } else if keymap::is_function(usage) {
+        tracing::debug!("Mac function {usage:#x} skipped: Windows has none");
+        return Ok(None);
+    } else {
+        let native = keymap::hid_to_windows(usage).ok_or_else(|| {
+            Error::Injection(format!("no Windows scan code for HID usage {usage:#x}"))
+        })?;
+        match scan_parts(native) {
+            (scan, true) => (0, scan, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY),
+            (scan, false) => (0, scan, KEYEVENTF_SCANCODE),
+        }
+    };
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    Ok(Some(keyboard(vk, scan, flags)))
+}
+
 fn send(inputs: &[INPUT]) -> Result<()> {
     if inputs.is_empty() {
         return Ok(());
@@ -507,7 +504,7 @@ fn is_down(event: &InjectEvent) -> bool {
                 0x63 => VK_DECIMAL.0,
                 _ => 0,
             };
-            [media_vk(usage).unwrap_or(vk), digit]
+            [virtual_key(usage).map_or(vk, |(vk, ..)| vk), digit]
         }
         InjectEvent::Button { button, .. } => {
             let vk = match button {
@@ -578,6 +575,40 @@ fn media_usage(vk: u32) -> Option<u16> {
 
 fn media_vk(usage: u16) -> Option<u16> {
     MEDIA_KEYS.iter().find(|m| m.1 == usage).map(|m| m.0)
+}
+
+const PRINT_SCREEN: u16 = 0x46;
+const PAUSE: u16 = 0x48;
+const NUM_LOCK: u16 = 0x53;
+
+/// The keys that go by their virtual key, with their scan code and flags: media
+/// keys, as keyboards send them, and the two whose scan code `SendInput` and
+/// `MapVirtualKeyW` take for the other one or for none. Pause has no scan code of
+/// its own there: 0x45 alone is Num Lock.
+fn virtual_key(usage: u16) -> Option<(u16, u16, KEYBD_EVENT_FLAGS)> {
+    match usage {
+        PAUSE => Some((VK_PAUSE.0, 0x45, KEYBD_EVENT_FLAGS(0))),
+        NUM_LOCK => Some((VK_NUMLOCK.0, 0x45, KEYEVENTF_EXTENDEDKEY)),
+        _ => media_vk(usage).map(|vk| (vk, 0, KEYEVENTF_EXTENDEDKEY)),
+    }
+}
+
+/// The usage of a hooked key; `None` for one that stays local.
+fn usage_of(vk: u32, scan_code: u32, extended: bool) -> Option<u16> {
+    // First: where a program or a Bluetooth keyboard leaves out the extended
+    // flag, the scan codes of media keys are those of letters.
+    if let Some(media) = media_usage(vk) {
+        return Some(media);
+    }
+    match native_scan(scan_code, extended) {
+        // With Alt held PrintScreen has a code of its own (SysRq), and so has
+        // Pause with Ctrl (Break).
+        0x0054 => Some(PRINT_SCREEN),
+        0xe046 => Some(PAUSE),
+        // Num Lock without its extended flag has the code of Pause.
+        0x0045 if vk == u32::from(VK_NUMLOCK.0) => Some(NUM_LOCK),
+        native => keymap::windows_to_hid(native),
+    }
 }
 
 /// A table scan code (`0xe0xx` for E0-prefixed keys) as `wScan` plus the
@@ -721,11 +752,7 @@ fn on_key(info: &KBDLLHOOKSTRUCT) -> bool {
         // Windows' keyboard layouts mark right Shift as extended, although its
         // scan code has no E0 prefix.
         let extended = info.flags.contains(LLKHF_EXTENDED) && info.vkCode != u32::from(VK_RSHIFT.0);
-        let native = native_scan(info.scanCode, extended);
-        // Media keys by their virtual key; other keys outside the table
-        // stay local.
-        let usage = keymap::windows_to_hid(native).or_else(|| media_usage(info.vkCode));
-        let Some(usage) = usage else {
+        let Some(usage) = usage_of(info.vkCode, info.scanCode, extended) else {
             return false;
         };
         let verdict = state.filter.key(usage, down, &state.lease);
@@ -1006,10 +1033,9 @@ mod tests {
         }
     }
 
-    /// Windows marks right Shift as extended although the key has no E0
-    /// prefix.
-    #[test]
-    fn right_shift_is_forwarded() {
+    /// Runs [`on_key`] while a peer is controlled: whether each event of a key
+    /// (virtual key, scan code, extended) is swallowed, and what is reported.
+    fn hooked(keys: &[(u32, u32, bool)]) -> Vec<(bool, Option<Captured>)> {
         let lease = Arc::new(Lease::default());
         assert!(lease.renew(std::time::Duration::from_secs(3600)));
         let (tx, mut rx) = mpsc::channel(4);
@@ -1022,17 +1048,84 @@ mod tests {
             elsewhere: false,
         };
         HOOK.with(|cell| *cell.borrow_mut() = Some(state));
-        for (flags, down) in [(LLKHF_EXTENDED, true), (LLKHF_EXTENDED | LLKHF_UP, false)] {
-            let info = KBDLLHOOKSTRUCT {
-                vkCode: 0xa1,
-                scanCode: 0x36,
-                flags,
+        let press_and_release = keys.iter().flat_map(|key| [(key, true), (key, false)]);
+        let events = press_and_release.map(|(&(vk, scan, extended), down)| {
+            let mut info = KBDLLHOOKSTRUCT {
+                vkCode: vk,
+                scanCode: scan,
                 ..Default::default()
             };
-            assert!(on_key(&info), "stayed on this computer, down: {down}");
-            let usage = keymap::RIGHT_SHIFT;
-            assert_eq!(rx.try_recv().ok(), Some(Captured::Key { usage, down }));
+            if extended {
+                info.flags |= LLKHF_EXTENDED;
+            }
+            if !down {
+                info.flags |= LLKHF_UP;
+            }
+            (on_key(&info), rx.try_recv().ok())
+        });
+        events.collect()
+    }
+
+    fn forwarded(usage: u16) -> [(bool, Option<Captured>); 2] {
+        [true, false].map(|down| (true, Some(Captured::Key { usage, down })))
+    }
+
+    /// Windows marks right Shift as extended although the key has no E0
+    /// prefix.
+    #[test]
+    fn right_shift_is_forwarded() {
+        assert_eq!(
+            hooked(&[(0xa1, 0x36, true)]),
+            forwarded(keymap::RIGHT_SHIFT)
+        );
+    }
+
+    /// The keys that share a scan code, or change it with Alt or Ctrl held, as
+    /// (virtual key, scan code, extended).
+    #[test]
+    fn keys_with_two_codes_are_forwarded_as_themselves() {
+        for (key, usage) in [
+            ((0x2c, 0x37, true), PRINT_SCREEN),
+            // With Alt held.
+            ((0x2c, 0x54, false), PRINT_SCREEN),
+            ((0x13, 0x45, false), PAUSE),
+            // With Ctrl held.
+            ((0x03, 0x46, true), PAUSE),
+            ((0x90, 0x45, true), NUM_LOCK),
+            ((0x90, 0x45, false), NUM_LOCK),
+            // Scroll Lock, also with Ctrl held.
+            ((0x91, 0x46, false), 0x47),
+            ((0x03, 0x46, false), 0x47),
+        ] {
+            assert_eq!(hooked(&[key]), forwarded(usage), "{key:x?}");
         }
+        // Play and mute without the extended flag have the codes of G and D.
+        // Media keys stay here unless the key map sends them.
+        for key in [(0xb3, 0x22, false), (0xad, 0x20, false)] {
+            assert_eq!(usage_of(key.0, key.1, key.2), media_usage(key.0));
+            assert_eq!(hooked(&[key]), [(false, None); 2], "{key:x?}");
+        }
+        assert_eq!(hooked(&[(0x47, 0x22, false)]), forwarded(0x0a));
+    }
+
+    /// `SendInput` takes the scan code of Pause for Num Lock.
+    #[test]
+    fn pause_and_num_lock_are_made_by_their_virtual_keys() {
+        let made = |usage, down| {
+            let input = key_input(usage, down).unwrap().unwrap();
+            // SAFETY: `keyboard` makes keyboard inputs only.
+            let key = unsafe { input.Anonymous.ki };
+            (key.wVk.0, key.wScan, key.dwFlags)
+        };
+        let (none, extended) = (KEYBD_EVENT_FLAGS(0), KEYEVENTF_EXTENDEDKEY);
+        assert_eq!(made(PAUSE, true), (0x13, 0x45, none));
+        assert_eq!(made(PAUSE, false), (0x13, 0x45, KEYEVENTF_KEYUP));
+        assert_eq!(made(NUM_LOCK, true), (0x90, 0x45, extended));
+        assert_eq!(made(keymap::MUTE, true), (0xad, 0, extended));
+        // Others by their scan code: A, and the right arrow with its prefix.
+        assert_eq!(made(0x04, true), (0, 0x1e, KEYEVENTF_SCANCODE));
+        assert_eq!(made(0x4f, true), (0, 0x4d, KEYEVENTF_SCANCODE | extended));
+        assert!(key_input(keymap::MISSION_CONTROL, true).unwrap().is_none());
     }
 
     #[test]

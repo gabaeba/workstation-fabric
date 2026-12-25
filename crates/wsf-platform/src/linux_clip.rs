@@ -30,6 +30,13 @@ const TEXT: [&str; 5] = [
 /// More than the addresses of [`MAX_CLIP_FILES`] files of the longest path.
 const MAX_LIST: usize = 4 << 20;
 
+/// The bytes to read for a text of `max` bytes in the end: in UTF-16, behind its
+/// mark, a line end takes four for one. More than that is too much whatever it
+/// is, also where the reading cuts a letter in two.
+const fn encoded(max: usize) -> usize {
+    4 * (max + 1) + 2
+}
+
 /// Content under the names other programs ask for it by.
 pub type Formats = Vec<(&'static str, Vec<u8>)>;
 
@@ -62,12 +69,14 @@ pub fn clip_from(
             ..Clip::default()
         }));
     }
-    // One that is too long is told by its one byte more.
-    if let Some(data) = first(&TEXT, MAX_CLIPBOARD) {
-        let text = text_from(&data);
+    if let Some(data) = first(&TEXT, encoded(MAX_CLIPBOARD)) {
+        let mut text = text_from(&data);
+        // One that is too long is told by its one byte more.
+        text.truncate(text.ceil_char_boundary(MAX_CLIPBOARD + 1));
         if !text.is_empty() {
+            let html = first(&[HTML], encoded(MAX_RICH)).map(|html| text_from(&html));
             return Ok(Some(Clip {
-                html: within(first(&[HTML], MAX_RICH), MAX_RICH).map(|html| text_from(&html)),
+                html: html.filter(|html| html.len() <= MAX_RICH),
                 rtf: within(first(&RTF, MAX_RICH), MAX_RICH),
                 ..Clip::text(text)
             }));
@@ -282,6 +291,35 @@ mod tests {
         let long = vec![b'a'; MAX_CLIPBOARD + 10];
         let text = read(&[("text/plain", &long)]).unwrap().text.unwrap();
         assert_eq!(text.len(), MAX_CLIPBOARD + 1, "read no further");
+        // The limit is that of the text in the end, not of how a program gives
+        // it: with CRLF, in UTF-16, or cut in the middle of a letter.
+        let utf16 = |text: &str| -> Vec<u8> {
+            let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+            [0xFF, 0xFE].into_iter().chain(units).collect()
+        };
+        let lines = MAX_CLIPBOARD / 2;
+        for (text, fits) in [
+            ("x\r\n".repeat(lines), true),
+            ("x\r\n".repeat(lines + 1), false),
+            ("\r\n".repeat(MAX_CLIPBOARD), true),
+            ("\r\n".repeat(3 * MAX_CLIPBOARD), false),
+            ("\u{1F600}".repeat(MAX_CLIPBOARD), false),
+        ] {
+            let whole = text.replace("\r\n", "\n");
+            for data in [text.clone().into_bytes(), utf16(&text)] {
+                let got = read(&[("text/plain", &data)]).unwrap().text.unwrap();
+                assert_eq!(got.len() <= MAX_CLIPBOARD, fits);
+                let same = if fits {
+                    got == whole
+                } else {
+                    whole.starts_with(&got)
+                };
+                assert!(same, "{} bytes of {}", got.len(), whole.len());
+            }
+        }
+        let page = "<\r\n".repeat(MAX_RICH / 2);
+        let rich = read(&[("text/plain", b"x"), ("text/html", &utf16(&page))]);
+        assert_eq!(rich.unwrap().html.map(|html| html.len()), Some(MAX_RICH));
         let page = vec![b'<'; MAX_RICH + 1];
         let rich = read(&[("text/plain", b"x"), ("text/html", &page)]).unwrap();
         assert!(rich.html.is_none() && rich.text.is_some());

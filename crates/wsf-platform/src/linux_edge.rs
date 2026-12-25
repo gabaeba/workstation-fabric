@@ -6,7 +6,7 @@
 //! know nothing of it. [`Over`] does the same for a window that shows a peer's
 //! screen. Pure, so the tests run on every OS.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use wsf_core::keymap;
@@ -300,10 +300,39 @@ impl Edge {
     }
 }
 
+/// What the windows with pictures know of the one pointer. Each has a thread of
+/// its own, so one may hear that the pointer came before the other hears that it
+/// left.
+#[derive(Default)]
+pub struct Pointer(Mutex<Seen>);
+
+#[derive(Default)]
+struct Seen {
+    /// Counts the times the pointer came to a window. The last one has it, or had
+    /// it last.
+    entry: u64,
+    /// It has not left that one yet.
+    here: bool,
+    /// Where the core has the pointer as far as the windows told it.
+    told: (i32, i32),
+    /// Where [`Over::leave`] sent it from there, if a peer was controlled: just
+    /// over an edge, if the peer is on that side too.
+    beyond: Option<(i32, i32)>,
+}
+
+impl Pointer {
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// The input of a window that shows a peer's screen over all of `monitor`.
 pub struct Over {
     filter: CaptureFilter,
     lease: Arc<Lease>,
+    pointer: Arc<Pointer>,
+    /// The last time the pointer came here, as [`Seen::entry`].
+    entry: u64,
     monitor: ScreenInfo,
     /// Where the pointer is on the window, while it is over it.
     at: Option<(f64, f64)>,
@@ -316,10 +345,12 @@ pub struct Over {
 }
 
 impl Over {
-    pub fn new(lease: Arc<Lease>, monitor: ScreenInfo) -> Over {
+    pub fn new(lease: Arc<Lease>, pointer: Arc<Pointer>, monitor: ScreenInfo) -> Over {
         Over {
             filter: CaptureFilter::default(),
             lease,
+            pointer,
+            entry: 0,
             monitor,
             at: None,
             told: (0, 0),
@@ -353,7 +384,21 @@ impl Over {
         self.left = None;
         self.told = self.spot(x, y);
         let mut events = Vec::new();
-        if !self.lease.active() {
+        let active = self.lease.active();
+        {
+            let mut seen = self.pointer.seen();
+            let beyond = seen.beyond.take();
+            // From another picture while a peer is controlled: on from where the
+            // core has the pointer, or it would stay beside ours for good.
+            if active && (seen.here || beyond.is_some()) {
+                let on_here = |&(x, y): &(i32, i32)| self.monitor.contains(x, y);
+                self.told = beyond.filter(on_here).unwrap_or(seen.told);
+            }
+            seen.entry += 1;
+            seen.here = true;
+            self.entry = seen.entry;
+        }
+        if !active {
             // The core takes control of a picture only for a cursor that came
             // from elsewhere, as this one did, or after a click.
             events.extend(no_buttons().chain([Captured::Elsewhere]));
@@ -368,7 +413,23 @@ impl Over {
         }
         self.at = Some((x, y));
         let now = self.spot(x, y);
-        let by = (now.0 - self.told.0, now.1 - self.told.1);
+        {
+            let mut seen = self.pointer.seen();
+            if seen.entry == self.entry {
+                seen.told = now;
+            } else if seen.here {
+                // It is on another picture already.
+                return Vec::new();
+            } else {
+                // Another picture heard late that it had it for a moment.
+                drop(seen);
+                return self.enter(x, y);
+            }
+        }
+        let by = (
+            now.0.saturating_sub(self.told.0),
+            now.1.saturating_sub(self.told.1),
+        );
         self.told = now;
         match self.parked.filter(|_| self.lease.active()) {
             None => {
@@ -403,6 +464,13 @@ impl Over {
             return Vec::new();
         }
         self.repeat = Repeat::default();
+        let pointer = self.pointer.clone();
+        let mut seen = pointer.seen();
+        if seen.entry != self.entry {
+            // Another picture has it already, and went on from here.
+            return Vec::new();
+        }
+        seen.here = false;
         let Some(park) = self.parked.filter(|_| self.lease.active()) else {
             // A peer that was asked may still accept.
             return self
@@ -422,17 +490,29 @@ impl Over {
         ];
         let nearest = beyond.into_iter().min_by_key(|(far, _)| *far);
         let (far, (x, y)) = nearest.unwrap_or_default();
-        let far = far.max(0) + 1;
-        self.steps(park, (x * far, y * far))
+        let far = far.max(0);
+        // Where the peer has no screen the core keeps it on the edge.
+        seen.told = (self.told.0 + x * far, self.told.1 + y * far);
+        seen.beyond = Some((seen.told.0 + x, seen.told.1 + y));
+        drop(seen);
+        self.steps(park, (x * (far + 1), y * (far + 1)))
     }
 
     /// Asked now and then: if a peer is still controlled after the pointer
-    /// left, it was over something on this very monitor, and control ends.
+    /// left, and no other picture got it, it was over something on this very
+    /// monitor, and control ends.
     pub fn check(&mut self) -> Option<Captured> {
         if self.left.is_none_or(|at| at.elapsed() < LEFT) {
             return None;
         }
         self.left = None;
+        {
+            let mut seen = self.pointer.seen();
+            if seen.entry != self.entry {
+                return None;
+            }
+            seen.beyond = None;
+        }
         let active = self.lease.active();
         active
             .then(|| self.filter.interrupt(&self.lease).report)
@@ -494,8 +574,8 @@ fn inside(screens: &[ScreenInfo], at: (i32, i32)) -> (i32, i32) {
         .iter()
         .map(|s| (near(at.0, s.x, s.right()), near(at.1, s.y, s.bottom())))
         .min_by_key(|p| {
-            let (dx, dy) = (i64::from(p.0 - at.0), i64::from(p.1 - at.1));
-            dx * dx + dy * dy
+            let square = |d: u32| u128::from(d).pow(2);
+            square(p.0.abs_diff(at.0)) + square(p.1.abs_diff(at.1))
         })
         .unwrap_or(at)
 }
@@ -816,9 +896,10 @@ mod tests {
     }
 
     /// Two monitors, the right one of which shows the peer's screen at half
-    /// the size.
+    /// the size. `beside` is a window on the left one.
     struct Shown {
         over: Over,
+        beside: Over,
         core: KvmController,
         lease: Arc<Lease>,
         peer: Option<(i32, i32)>,
@@ -838,9 +919,11 @@ mod tests {
                 peer: PEER,
                 screen: theirs,
             }]);
-            let lease = Arc::new(Lease::default());
+            let (lease, pointer) = (Arc::new(Lease::default()), Arc::<Pointer>::default());
+            let over = |on| Over::new(lease.clone(), pointer.clone(), on);
             Shown {
-                over: Over::new(lease.clone(), screens[1]),
+                over: over(screens[1]),
+                beside: over(screens[0]),
                 core,
                 lease,
                 peer: None,
@@ -864,7 +947,10 @@ mod tests {
                         Action::SetSuppress(true) => {
                             self.lease.renew(Duration::from_secs(60));
                         }
-                        Action::Warp { x, y } => self.over.parked(Some((x, y))),
+                        Action::Warp { x, y } => {
+                            self.over.parked(Some((x, y)));
+                            self.beside.parked(Some((x, y)));
+                        }
                         Action::Pointer { x, y } => self.peer = Some((x, y)),
                         Action::Forward(frame) => self.sent.push(frame),
                         Action::StopControl { reason, .. } => {
@@ -875,6 +961,22 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// The left monitor shows another screen of the peer, one to one.
+        fn both() -> Shown {
+            let mut shown = Shown::new();
+            let monitors = [screen(0, 0, 1920, 1080), screen(1920, 0, 1920, 1080)];
+            let theirs = [screen(-1920, 0, 1920, 1080), screen(0, 0, 3840, 2160)];
+            shown.core.set_peer_screens(PEER, theirs.to_vec());
+            let pictures = monitors.into_iter().zip(theirs);
+            let pictures = pictures.map(|(monitor, screen)| Projection {
+                monitor,
+                peer: PEER,
+                screen,
+            });
+            shown.core.set_projections(pictures.collect());
+            shown
         }
 
         fn enter(&mut self, x: f64, y: f64) {
@@ -949,6 +1051,90 @@ mod tests {
         assert!(!shown.lease.active());
         shown.enter(1900.0, 540.0);
         assert!(shown.over.is_away(), "and back from it");
+    }
+
+    /// The pointer goes from one picture of a peer to another: control goes on,
+    /// with the peer's pointer where ours is, whichever window hears of it first
+    /// and from wherever it was seen last.
+    #[test]
+    fn the_pointer_moves_on_between_two_pictures() {
+        for (from, left_first) in [((3.0, 540.0), true), ((3.0, 540.0), false)]
+            .into_iter()
+            // Seen last near the upper edge, where the peer has nothing.
+            .chain([((900.0, 5.0), true), ((900.0, 5.0), false)])
+        {
+            let mut shown = Shown::both();
+            shown.enter(from.0, from.1);
+            assert!(shown.over.is_away());
+            if left_first {
+                let events = shown.over.leave();
+                shown.report(events);
+            }
+            let events = shown.beside.enter(1900.0, 500.0);
+            shown.report(events);
+            if !left_first {
+                let late = shown.over.motion(from.0 - 1.0, from.1);
+                shown.report(late);
+                let events = shown.over.leave();
+                shown.report(events);
+            }
+            assert_eq!(shown.peer, Some((-20, 500)), "{from:?} {left_first}");
+            std::thread::sleep(LEFT);
+            assert_eq!(shown.over.check(), None);
+            let events = shown.beside.motion(1000.0, 400.0);
+            shown.report(events);
+            assert_eq!(shown.peer, Some((-920, 400)));
+            assert!(shown.ended.is_empty() && shown.beside.is_away());
+            // Then onto a window over this one, where no picture gets it.
+            let events = shown.beside.leave();
+            shown.report(events);
+            std::thread::sleep(LEFT);
+            let event = shown.beside.check();
+            shown.report(event);
+            assert_eq!(shown.ended, ["secure screen"]);
+            // What was left there says nothing about the next control.
+            shown.enter(100.0, 100.0);
+            assert_eq!(shown.peer, Some((200, 200)));
+        }
+    }
+
+    /// The pointer rubs along the edge between two pictures, and the window it was
+    /// on for a moment hears of that only after it is gone.
+    #[test]
+    fn a_picture_that_hears_late_does_not_keep_the_pointer() {
+        let mut shown = Shown::both();
+        shown.enter(3.0, 540.0);
+        let events = shown.over.leave();
+        shown.report(events);
+        shown.enter(1.0, 540.0);
+        let events = shown.beside.enter(1919.0, 540.0);
+        shown.report(events);
+        // Until the end of that there is no telling which is newer.
+        shown.motion(4.0, 540.0);
+        let events = shown.beside.leave();
+        shown.report(events);
+        // To the pixel of this monitor, which shows the peer's screen at half its size.
+        let near = |peer: Option<(i32, i32)>, x: i32, y: i32| {
+            peer.is_some_and(|at| at.0.abs_diff(x) <= 2 && at.1.abs_diff(y) <= 2)
+        };
+        shown.motion(10.0, 600.0);
+        assert!(near(shown.peer, 20, 1200), "{:?}", shown.peer);
+        std::thread::sleep(LEFT);
+        assert_eq!((shown.over.check(), shown.beside.check()), (None, None));
+        shown.motion(500.0, 300.0);
+        assert!(near(shown.peer, 1000, 600), "{:?}", shown.peer);
+        assert!(shown.ended.is_empty() && shown.over.is_away());
+    }
+
+    #[test]
+    fn far_away_points_come_back_inside_the_nearest_screen() {
+        let screens = [screen(0, 0, 1920, 1080), screen(1920, 0, 1920, 1080)];
+        for (at, back) in [
+            ((i32::MIN + 648, 500), (INSET, 500)),
+            ((i32::MAX, i32::MAX), (3839 - INSET, 1079 - INSET)),
+        ] {
+            assert_eq!(inside(&screens, at), back);
+        }
     }
 
     #[test]

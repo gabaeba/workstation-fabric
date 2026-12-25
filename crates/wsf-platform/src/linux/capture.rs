@@ -22,6 +22,7 @@ use wsf_core::{Error, Result};
 
 use super::{SessionKind, no_session, session};
 use crate::CAPTURE_QUEUE;
+use crate::linux_edge::Pointer;
 
 /// What the core and the caller ask of the capture's thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,8 @@ struct Task {
     dropped: Arc<AtomicU64>,
     /// Where the core put the cursor last.
     parked: Mutex<Option<(i32, i32)>>,
+    /// For the windows with pictures.
+    pointer: Arc<Pointer>,
 }
 
 impl Task {
@@ -111,6 +114,7 @@ impl Capture {
             events,
             dropped: dropped.clone(),
             parked: Mutex::new(None),
+            pointer: Arc::default(),
         });
         let (at_edges, (tell, thread)) = match session() {
             Some(SessionKind::X11) => (false, x11::start(task.clone())?),

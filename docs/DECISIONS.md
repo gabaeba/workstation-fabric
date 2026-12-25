@@ -3593,3 +3593,15 @@ Where there was a choice:
    command fails, and nothing asks again for three minutes. Where the service itself wakes a
    computer nobody waits for the answer, and it goes on asking: its own network may still
    come up. An interface without a mask counts as no network.
+7. **Pause and Num Lock go by their virtual keys on Windows**, as media keys do (D69), and the
+   table of scan codes stays as it is: its two codes are the ones the hook reports, but
+   `SendInput` takes the one of Pause for Num Lock and knows none for the other. Alt+PrintScreen
+   and Ctrl+Break are looked up beside the table, since they are second codes of keys in it.
+   Break travels as Pause, its key, so on a Windows peer it is pressed as Ctrl+Pause.
+8. **The windows with pictures share where the pointer is.** Each has a thread, and on Wayland
+   possibly a connection, of its own, so one can hear that the pointer came before the other hears
+   that it left. The last window it came to has it. A window ends control 50 ms after the pointer
+   left only if no other one got it.
+9. **The clipboard adapters read more than the limit and count afterwards**: twice as many
+   UTF-16 units on Windows, four times the bytes on Linux, where a line end can take that many.
+   Whatever is longer is over the limit in any form.

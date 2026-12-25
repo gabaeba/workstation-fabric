@@ -81,7 +81,7 @@ impl PictureInput {
         let handle = queue.handle();
         let seat: WlSeat = globals.bind(&handle, 5..=8, ()).ok()?;
         let mut state = State {
-            over: Over::new(task.lease.clone(), monitor),
+            over: Over::new(task.lease.clone(), task.pointer.clone(), monitor),
             task,
             monitor,
             shown,

@@ -409,12 +409,13 @@ fn read(window: HWND, marks: &[(&str, u32)], formats: Formats) -> Result<Option<
     if let Some(paths) = files.flatten().filter(|paths| !paths.is_empty()) {
         return Ok(Some(Raw::Files(paths)));
     }
-    // UTF-16 up to the first NUL. Every unit is at least one UTF-8 byte, so
-    // more units than the limit is too large.
+    // UTF-16 up to the first NUL. Every unit is at least one UTF-8 byte, but a
+    // line end of two becomes one, so only more than twice the limit is too
+    // large for sure. It still is without its line ends, and the core says so.
     let units = with_data(&open, CF_UNICODETEXT.0.into(), |bytes| {
         let units = bytes.as_chunks::<2>().0.iter();
         let units = units.map(|&c| u16::from_le_bytes(c));
-        let units = units.take_while(|&u| u != 0).take(MAX_CLIPBOARD + 1);
+        let units = units.take_while(|&u| u != 0).take(2 * (MAX_CLIPBOARD + 1));
         units.collect::<Vec<u16>>()
     });
     if let Some(units) = units.filter(|units| !units.is_empty()) {

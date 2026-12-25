@@ -14,8 +14,7 @@ use wsf_core::video::DisplayMode;
 
 use crate::picture::{Color, Matrix};
 
-/// Bits of `frame_num` and of `pic_order_cnt_lsb`. A slice header never has
-/// enough zero bits in a row to need emulation prevention with them.
+/// Bits of `frame_num` and of `pic_order_cnt_lsb`.
 pub const COUNTER_BITS: u32 = 8;
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
@@ -85,10 +84,10 @@ impl Sequence {
         let picture = across.checked_mul(down)?;
         let rate = (u64::from(picture) * u64::from(mode.refresh_mhz)).div_ceil(1000);
         let fits = |&&(_, per_second, per_picture, most): &&(u8, u64, u32, u32)| {
-            let side = across.max(down);
+            let side = u64::from(across.max(down));
             rate <= per_second
                 && picture <= per_picture
-                && side * side <= 8 * per_picture
+                && side * side <= 8 * u64::from(per_picture)
                 && kbps <= most
         };
         Some(Sequence {
@@ -233,8 +232,12 @@ impl Sequence {
     /// and its length in bits. The macroblocks follow at the next bit.
     pub fn slice_header(&self, picture: &Picture) -> (Vec<u8>, u32) {
         let (nal, bits) = self.slice(picture);
-        let length = 8 * 5 + bits.count;
-        (unit(nal, &bits.bytes), length)
+        let header = unit(nal, &bits.bytes);
+        // The last byte may have bits to spare. Emulation prevention, which the
+        // zeros around some `idr_id` need, adds whole bytes before it.
+        let spare = 8 * bits.bytes.len() as u32 - bits.count;
+        let length = 8 * header.len() as u32 - spare;
+        (header, length)
     }
 
     fn slice(&self, picture: &Picture) -> (u8, Bits) {
@@ -417,6 +420,8 @@ pub mod tests {
         assert_eq!(level(7680, 4320, 120_000, 100_000), Some(62));
         assert_eq!(level(3840, 2160, 240_000, 100_000), Some(61));
         assert_eq!(level(16_384, 16_384, 60_000, 100_000), None);
+        // Few macroblocks, but far too many in a row.
+        assert_eq!(level(16 * 65_536, 16, 1_000, 1_000), None);
     }
 
     #[test]
@@ -440,5 +445,16 @@ pub mod tests {
             assert_eq!(bytes, [&[0, 0, 0, 1, nal][..], &packed].concat());
             assert_eq!(count as usize, 40 + length);
         }
+        // idr_pic_id 8191 is 13 zeros, a one and 13 zeros, between eight zeros of
+        // frame_num and eight of the order count: 58 bits, and one byte more
+        // against the start code that would be inside them.
+        let picture = Picture {
+            number: 0,
+            idr_id: 8191,
+        };
+        let (bytes, count) = high.slice_header(&picture);
+        let header = [0x88, 0x80, 0, 2, 0, 0, 3, 3, 0xc0];
+        assert_eq!(bytes[5..], header);
+        assert_eq!(count, 40 + 58 + 8);
     }
 }

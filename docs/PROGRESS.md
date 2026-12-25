@@ -298,6 +298,10 @@ in D97.
 | A computer that stands still | Done in simulation | `a_stall_of_the_viewer_is_no_silence_of_the_source` and `a_stall_of_the_computer_is_no_silence_of_the_peer`, which stop both nodes for longer than the silence |
 | Control that comes back at once, two sessions at once, pairing | Done in simulation | `tests/kvm.rs` with a raw peer that sends `Stop` and the next request together, 19 times with a key held; `tests/clipboard.rs` and `tests/files.rs` with messages and a file on the session that lost; `tests/node.rs` with a copy of the node's own identity and with a pairing window that nobody waits at |
 | Copying a changed file again, contexts after a new identity, more than 16 displays, waking a computer out of reach | Done in simulation | `tests/clipboard.rs`, `tests/contexts.rs`, `tests/awake.rs` and the unit tests of `kvm` and `control`. That the packets go out on a real network is as untried as before |
+| Long texts on the clipboard | Windows: done, on the clipboard of a private window station. Linux: done in simulation | `tests/windows_clipboard.rs` and the unit tests of `linux_clip`: texts at the limit and just over it with CRLF, in UTF-16 and cut inside a letter |
+| Pause, Num Lock, PrintScreen with Alt, Break, media keys on Windows | Done in simulation | Unit tests of `windows` with the events of the hook and the inputs for `SendInput`. Not typed on a keyboard |
+| Two pictures of one peer on Wayland | Done in simulation | Unit test of `linux_edge` with the real controller, with the two windows hearing of the pointer in either order. Not on a desktop |
+| Video: parameter sets, unit headers, frame numbers, slice headers, empty windows | Done in simulation | Unit tests of `bitstream`, `h264`, `h264::dpb` and `picture`. No GPU was used |
 
 ## The Windows programs without the Visual C++ runtime (2026-12-22)
 
