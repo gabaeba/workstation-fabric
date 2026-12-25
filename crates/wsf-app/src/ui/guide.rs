@@ -480,6 +480,13 @@ pub static TOPICS: [Topic; 12] = [
                 ),
             ),
             (
+                msg!("You want to end it at the computer with the webcam"),
+                msg!(
+                    "The menu of its tray or menu bar icon names the computer that gets the camera or \
+                     the microphone. Open that entry to revoke the access."
+                ),
+            ),
+            (
                 msg!("The call app shows an error"),
                 msg!(
                     "Turn “Camera” on first, then pick the camera in the call app. If it is not in \

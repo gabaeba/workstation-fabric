@@ -108,6 +108,21 @@ impl PairedPeer {
             Capability::Camera => self.allow_camera,
         }
     }
+
+    fn flag(&mut self, what: Capability) -> &mut bool {
+        match what {
+            Capability::Control => &mut self.allow_control,
+            Capability::View => &mut self.allow_view,
+            Capability::Extend => &mut self.allow_extend,
+            Capability::Clipboard => &mut self.allow_clipboard,
+            Capability::Audio => &mut self.allow_audio,
+            Capability::Microphone => &mut self.allow_microphone,
+            Capability::Contexts => &mut self.allow_contexts,
+            Capability::Files => &mut self.allow_files,
+            Capability::Awake => &mut self.allow_awake,
+            Capability::Camera => &mut self.allow_camera,
+        }
+    }
 }
 
 /// What a peer may do with this device. Each is granted on its own.
@@ -163,6 +178,9 @@ struct File {
 pub struct TrustStore {
     path: PathBuf,
     peers: Vec<PairedPeer>,
+    /// Permissions that were withdrawn while the file could not be written: it
+    /// still grants them, so withdrawing one again has to write it.
+    unsaved: Vec<(DeviceId, Capability)>,
 }
 
 impl TrustStore {
@@ -172,16 +190,19 @@ impl TrustStore {
         Ok(TrustStore {
             path,
             peers: file.peers,
+            unsaved: Vec::new(),
         })
     }
 
-    fn save(&self) -> Result<()> {
+    fn save(&mut self) -> Result<()> {
         write_json(
             &self.path,
             &File {
                 peers: self.peers.clone(),
             },
-        )
+        )?;
+        self.unsaved.clear();
+        Ok(())
     }
 
     pub fn peers(&self) -> &[PairedPeer] {
@@ -233,28 +254,31 @@ impl TrustStore {
     }
 
     /// Grants or withdraws a permission of `id` and saves. Returns whether
-    /// the peer is paired.
+    /// the peer is paired. When it cannot be saved, a withdrawal counts all the
+    /// same until this device restarts, and a grant does not.
     pub fn set_allow(&mut self, id: DeviceId, what: Capability, allow: bool) -> Result<bool> {
         let Some(peer) = self.peers.iter_mut().find(|p| p.id == id) else {
             return Ok(false);
         };
-        let flag = match what {
-            Capability::Control => &mut peer.allow_control,
-            Capability::View => &mut peer.allow_view,
-            Capability::Extend => &mut peer.allow_extend,
-            Capability::Clipboard => &mut peer.allow_clipboard,
-            Capability::Audio => &mut peer.allow_audio,
-            Capability::Microphone => &mut peer.allow_microphone,
-            Capability::Contexts => &mut peer.allow_contexts,
-            Capability::Files => &mut peer.allow_files,
-            Capability::Awake => &mut peer.allow_awake,
-            Capability::Camera => &mut peer.allow_camera,
-        };
-        if *flag != allow {
-            *flag = allow;
-            self.save()?;
+        let flag = peer.flag(what);
+        let granted = std::mem::replace(flag, allow);
+        let unsaved = self.unsaved.contains(&(id, what));
+        if granted == allow && (allow || !unsaved) {
+            return Ok(true);
         }
-        Ok(true)
+        let Err(e) = self.save() else {
+            return Ok(true);
+        };
+        if allow {
+            if let Some(peer) = self.peers.iter_mut().find(|p| p.id == id) {
+                *peer.flag(what) = false;
+            }
+            return Err(e);
+        }
+        if !unsaved {
+            self.unsaved.push((id, what));
+        }
+        Err(Error::WithdrawalNotSaved(Box::new(e)))
     }
 
     /// Sets the size of the bar on pictures of `id`, 0 for none, and saves.
@@ -367,6 +391,40 @@ mod tests {
             addrs,
             ["10.0.0.9:7", "10.0.0.1:3", "10.0.0.1:5", "10.0.0.1:4"]
         );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Access that was withdrawn must not come back unannounced because the disk
+    /// failed: asking again saves it. And a grant that failed gives nothing.
+    #[test]
+    fn a_permission_that_cannot_be_saved_says_so_and_is_saved_when_asked_again() {
+        let home = crate::temp_dir("trust-unsaved");
+        let (id, file) = (DeviceId([1; 32]), home.join("peers.json"));
+        let mut store = TrustStore::load(&home).unwrap();
+        store
+            .insert(PairedPeer::new(id, "Mac", Vec::new()))
+            .unwrap();
+        store.set_allow(id, Capability::Camera, true).unwrap();
+        let saved = std::fs::read(&file).unwrap();
+        // No file can take the place of a folder.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+
+        for _ in 0..2 {
+            let error = store.set_allow(id, Capability::Camera, false).unwrap_err();
+            let error = error.to_string();
+            assert!(error.starts_with("access ended now"), "{error}");
+            assert!(!store.get(id).unwrap().allows(Capability::Camera));
+        }
+        assert!(store.set_allow(id, Capability::View, true).is_err());
+        assert!(!store.get(id).unwrap().allows(Capability::View));
+
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, saved).unwrap();
+        let stored = || TrustStore::load(&home).unwrap().get(id).cloned().unwrap();
+        assert!(stored().allows(Capability::Camera), "it would come back");
+        store.set_allow(id, Capability::Camera, false).unwrap();
+        assert!(!stored().allows(Capability::Camera));
         std::fs::remove_dir_all(home).unwrap();
     }
 

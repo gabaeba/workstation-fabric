@@ -99,7 +99,10 @@ has not been audited by a third party.
 `allow_control` on a paired peer means "this peer may control this device's
 keyboard and mouse". It defaults to off, pairing does not grant it, the
 `allow` and `deny` console commands change it, and unpairing removes it with
-the peer. Withdrawing it while that peer controls this device ends control
+the peer. A permission that is withdrawn counts at once, also when `peers.json`
+cannot be written: then the error says that it comes back with the next start, and
+withdrawing it again writes the file. One that is given and cannot be saved is not
+given. Withdrawing it while that peer controls this device ends control
 at once (releasing everything first).
 
 The 2a model is this single flag on the receiving side. The finer split in
@@ -734,7 +737,8 @@ Two flags on a paired peer, independent of each other and of the others:
 `allow` and `deny` with `audio` or `microphone` change them, as do the
 permission rows of the app's Devices page and the tray. Withdrawing one ends
 that peer's streams of that source at once: the capture stops first, then the
-listener is told. Unpairing, revocation by the peer and shutdown end all
+listener is told. While a peer gets the microphone or the camera, the top of the
+tray menu names it and offers to withdraw the permission (D95). Unpairing, revocation by the peer and shutdown end all
 streams with the peer.
 
 Only the listener starts a stream, and only one it asked for plays: no peer

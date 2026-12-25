@@ -3492,3 +3492,31 @@ that came from another device (D35).
 
 What this cannot do: take back what was sent before, or keep other software from syncing the
 system's clipboard.
+
+## D95. The tray says who gets the camera and the microphone (2026-12-25)
+
+Decided on 2026-12-25. After a call the light of the webcam was still on, and what used it was
+said only on a page of the app.
+
+1. **An entry for each computer that gets the camera or the microphone now**, at the top of
+   the menu, while the stream runs. A permission, a stream that waits or was refused, and what
+   comes from the other computer are not in it: D78 keeps what runs apart from what is allowed.
+   One function decides it for the tray and for the "Sound and camera" page.
+2. **It names the computer, not the call.** The picture goes into the virtual camera of OBS
+   Studio (D87), which does not tell which program reads it or when a call ended. A guess would
+   be wrong just when it matters.
+3. **It revokes the permission**, one command for each of the two, and says that access stays
+   off until it is allowed again. Ending only the stream would not last, because the other
+   computer asks for it again by itself while its switch is on. The command is a `deny` with the
+   whole device ID, so a menu that is out of date can only take access away.
+4. **A refusal opens the window.** The tray has no place for an error, and access that did not
+   end must not go unseen.
+5. **A withdrawal counts at once, also when it cannot be saved.** The error then says that access
+   comes back with the next start, and withdrawing it again writes the file. A grant that cannot
+   be saved is taken back, because the user was told that it failed.
+
+The dot on the icon and its tooltip stay for transfers. The system sound is not in the menu: it
+is what this computer plays, not its room.
+
+Rejected: a notification when a stream starts, which comes with every call; a dot of its own,
+which says neither what nor to whom.

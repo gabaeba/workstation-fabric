@@ -164,7 +164,8 @@ impl Node {
     }
 
     /// Grants or withdraws a permission of `id`. What it was used for ends at
-    /// once, also if the change cannot be saved.
+    /// once, also if the change cannot be saved: then the error says so, and
+    /// withdrawing it again saves it. A grant that cannot be saved gives nothing.
     pub fn set_allow(&self, id: DeviceId, what: Capability, allow: bool) -> Result<()> {
         let mut st = self.inner.lock();
         let shared_before = st.trust.get(id).is_some_and(|p| p.allow_clipboard);

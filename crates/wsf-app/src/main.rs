@@ -192,6 +192,7 @@ fn service_event(
     }
     let open = match &msg {
         FromService::Quit => return true,
+        reply if is_refused_deny(reply) => true,
         FromService::Raise => true,
         FromService::Prompt(prompt) => prompt.is_some(),
         FromService::Snapshot(s) => *first && s.pairing.prompt.is_some(),
@@ -222,6 +223,12 @@ fn service_event(
         open_main_window(store, cx);
     }
     false
+}
+
+/// The service could not take access away as asked, which the tray cannot say: the
+/// window opens with the error.
+fn is_refused_deny(msg: &FromService) -> bool {
+    matches!(msg, FromService::Reply { line, result: Err(_) } if line.starts_with("deny "))
 }
 
 fn show_in_tray(tray: &mut Tray, store: &Store) {
@@ -259,6 +266,26 @@ fn tray_action(store: &Entity<Store>, action: TrayAction, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Somebody who revokes the camera from the tray must learn that it failed, and
+    /// no other answer may open a window.
+    #[test]
+    fn a_refused_deny_opens_the_window() {
+        let peer = wsf_core::DeviceId([7; 32]);
+        let reply = |command: model::Command, result: Result<&str, &str>| FromService::Reply {
+            line: command.line(),
+            result: result.map(String::from).map_err(String::from),
+        };
+        let allow = |on| model::Command::Allow {
+            peer,
+            what: wsf_core::Capability::Camera,
+            on,
+        };
+        assert!(is_refused_deny(&reply(allow(false), Err("no"))));
+        assert!(!is_refused_deny(&reply(allow(false), Ok(""))));
+        assert!(!is_refused_deny(&reply(allow(true), Err("no"))));
+        assert!(!is_refused_deny(&reply(model::Command::Stop, Err("no"))));
+    }
 
     #[test]
     fn only_a_sign_in_start_stays_in_the_tray() {

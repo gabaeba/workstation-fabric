@@ -57,6 +57,10 @@ pub enum Error {
     /// See [`video::Presented::Dismissed`].
     #[error("the window was closed")]
     WindowClosed { forget: bool },
+    #[error(
+        "access ended now, but this could not be saved ({0}); it comes back when the service restarts, unless you withdraw it again before"
+    )]
+    WithdrawalNotSaved(Box<Error>),
     #[error("invalid file {path}: {reason}")]
     InvalidFile { path: PathBuf, reason: String },
     #[error("identity error: {0}")]

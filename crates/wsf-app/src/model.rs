@@ -1145,6 +1145,23 @@ pub struct HeardRow {
     pub live: bool,
 }
 
+/// Whether a device gets this one's sound, microphone or camera right now. That it
+/// may, or that a stream waits or was refused, is not it.
+fn gets_now(s: &Snapshot, id: &DeviceId, what: Capability) -> bool {
+    let sound = |source| {
+        let mut streams = s.audio.iter().filter(|a| a.state == "running");
+        streams.any(|a| a.role == AudioRole::Source && a.peer == *id && a.source == source)
+    };
+    match what {
+        Capability::Audio => sound(AudioSource::System),
+        Capability::Microphone => sound(AudioSource::Microphone),
+        Capability::Camera => {
+            camera_stream(s, id, DisplayRole::Source).is_some_and(|c| c.state == "running")
+        }
+        _ => false,
+    }
+}
+
 /// What a device may have of this one: its sound, its microphone, then its
 /// camera.
 pub fn heard_rows(snapshot: &Snapshot, peer: &PeerInfo, os: &str) -> Vec<HeardRow> {
@@ -1152,6 +1169,7 @@ pub fn heard_rows(snapshot: &Snapshot, peer: &PeerInfo, os: &str) -> Vec<HeardRo
     let name = &peer.peer.name;
     let rows = permission_rows(snapshot, peer, os).into_iter();
     rows.filter_map(|permission| {
+        let live = gets_now(snapshot, &peer.peer.id, permission.what);
         let (source, title, hears) = match permission.what {
             Capability::Audio => (
                 AudioSource::System,
@@ -1173,7 +1191,7 @@ pub fn heard_rows(snapshot: &Snapshot, peer: &PeerInfo, os: &str) -> Vec<HeardRo
                         None if permission.on => tr!("Allowed").into(),
                         None => tr!("Off for this device").into(),
                     },
-                    live: camera.is_some_and(|c| c.state == "running"),
+                    live,
                     permission,
                 });
             }
@@ -1182,7 +1200,6 @@ pub fn heard_rows(snapshot: &Snapshot, peer: &PeerInfo, os: &str) -> Vec<HeardRo
         let mut streams = snapshot.audio.iter();
         let stream = streams
             .find(|a| a.role == AudioRole::Source && a.peer == peer.peer.id && a.source == source);
-        let live = stream.is_some_and(|a| a.state == "running");
         let detail = match stream {
             Some(_) if live => format!("{} · {hears}", tr!("Live")),
             Some(a) => sound_state(&a.state),
@@ -2655,6 +2672,11 @@ pub fn tray_menu(service: ServiceView<'_>, os: &str) -> Vec<MenuEntry> {
     let header = format!("Workstation Fabric · {}", count_label(online_count(s)));
     entries.push(item(header, None));
     let peers = paired_in_order(s);
+    let live: Vec<MenuEntry> = peers.iter().filter_map(|p| live_submenu(s, p)).collect();
+    if !live.is_empty() {
+        entries.push(MenuEntry::Separator);
+        entries.extend(live);
+    }
     if !peers.is_empty() {
         entries.push(MenuEntry::Separator);
     }
@@ -2683,6 +2705,39 @@ pub fn tray_menu(service: ServiceView<'_>, os: &str) -> Vec<MenuEntry> {
     entries.push(item(tr!("Open Workstation Fabric"), Some(TrayAction::Open)));
     entries.push(item(tr!("Quit"), Some(TrayAction::Quit)));
     entries
+}
+
+/// That a device gets this one's camera or microphone now, and the commands that
+/// end it. They withdraw the permission, so a menu that is out of date can only
+/// take access away.
+fn live_submenu(s: &Snapshot, peer: &PeerInfo) -> Option<MenuEntry> {
+    let id = peer.peer.id;
+    let name = peer_label(s, peer);
+    let camera = gets_now(s, &id, Capability::Camera);
+    let microphone = gets_now(s, &id, Capability::Microphone);
+    let label = match (camera, microphone) {
+        (true, true) => tr!("Camera and microphone live to {name}", name),
+        (true, false) => tr!("Camera live to {name}", name),
+        (false, true) => tr!("Microphone live to {name}", name),
+        (false, false) => return None,
+    };
+    let revoke = |label, what| {
+        let on = false;
+        item(label, run(Command::Allow { peer: id, what, on }))
+    };
+    let mut entries = vec![item(
+        tr!("Access stays off until you allow it again."),
+        None,
+    )];
+    if camera {
+        let label = tr!("Revoke camera access for {name}", name);
+        entries.push(revoke(label, Capability::Camera));
+    }
+    if microphone {
+        let label = tr!("Revoke microphone access for {name}", name);
+        entries.push(revoke(label, Capability::Microphone));
+    }
+    Some(MenuEntry::Submenu { label, entries })
 }
 
 fn device_submenu(s: &Snapshot, peer: &PeerInfo, os: &str) -> MenuEntry {
@@ -7255,6 +7310,117 @@ pub(crate) mod tests {
         let menu = tray_menu(ServiceView::Connected(&s), "windows");
         let entry = find(submenu(&menu, "Mac ·"), "May use this PC's camera");
         assert_eq!(line_of(entry), Some(format!("deny {id} camera")));
+    }
+
+    /// The top of the tray says who sees and hears this computer now, and only
+    /// that: a permission, a stream that waits and what comes from there do not
+    /// count. Its commands only take access away, from the device they name.
+    #[test]
+    fn the_tray_names_who_gets_the_camera_and_microphone() {
+        let mac = DeviceId([MAC; 32]);
+        let twin = DeviceId([0xab; 32]);
+        let mut s = snapshot(vec![
+            peer(MAC, "Mac", true),
+            peer(0xab, "Mac", true),
+            peer(LINUX, "Box", true),
+        ]);
+        for p in &mut s.peers {
+            (p.peer.allow_camera, p.peer.allow_microphone) = (true, true);
+        }
+        let camera = |peer, role, state: &str| DisplayInfo {
+            role,
+            target: DisplayTarget::Camera,
+            screen: None,
+            state: state.into(),
+            ..virtual_display(peer, screen(0))
+        };
+        let sound = |byte, source, role, state: &str| AudioInfo {
+            role,
+            ..listener(byte, source, state)
+        };
+        use AudioSource::{Microphone, System};
+        use DisplayRole::{Source, Viewer};
+        // What stands between the header and the first device, with its lines.
+        let live = |s: &Snapshot| -> Vec<(String, Vec<String>)> {
+            let menu = tray_menu(ServiceView::Connected(s), "windows");
+            let first = ["Mac", "Box"].map(|n| format!("{n} "));
+            let device = |e: &MenuEntry| {
+                matches!(e, MenuEntry::Submenu { label, .. }
+                    if first.iter().any(|n| label.starts_with(n)))
+            };
+            let entries = menu.into_iter().skip(1).take_while(|e| !device(e));
+            let submenu = entries.filter_map(|e| match e {
+                MenuEntry::Submenu { label, entries } => Some((label, entries)),
+                _ => None,
+            });
+            let lines = |entries: Vec<MenuEntry>| {
+                assert_eq!(
+                    entries[0],
+                    item("Access stays off until you allow it again.", None)
+                );
+                let lines = entries.iter().skip(1);
+                lines.map(|e| line_of(Some(e)).unwrap()).collect()
+            };
+            submenu.map(|(label, e)| (label, lines(e))).collect()
+        };
+
+        for state in ["opening", "waiting (refused: not allowed)", "ending"] {
+            s.displays = vec![camera(mac, Source, state)];
+            s.audio = vec![sound(MAC, Microphone, AudioRole::Source, state)];
+            assert!(live(&s).is_empty(), "{state}");
+        }
+        s.displays = vec![camera(mac, Viewer, "running")];
+        s.audio = vec![
+            sound(MAC, Microphone, AudioRole::Listener, "running"),
+            sound(MAC, System, AudioRole::Source, "running"),
+        ];
+        assert!(live(&s).is_empty(), "what comes from there, and the sound");
+
+        s.displays.push(camera(twin, Source, "running"));
+        s.audio
+            .push(sound(0xab, Microphone, AudioRole::Source, "running"));
+        s.audio
+            .push(sound(LINUX, Microphone, AudioRole::Source, "running"));
+        s.transfers = vec![transfer(
+            1,
+            Direction::Outgoing,
+            "a.mov",
+            TransferState::Running,
+        )];
+        let (dot, tip) = (true, tray_status(ServiceView::Connected(&s)));
+        assert_eq!(tip.1, dot, "the dot stays that of a transfer");
+        let label = peer_label(&s, &s.peers[1]);
+        assert_ne!(label, "Mac", "told from the other one");
+        let linux = DeviceId([LINUX; 32]);
+        assert_eq!(
+            live(&s),
+            [
+                (
+                    "Microphone live to Box".to_string(),
+                    vec![format!("deny {linux} microphone")]
+                ),
+                (
+                    format!("Camera and microphone live to {label}"),
+                    vec![
+                        format!("deny {twin} camera"),
+                        format!("deny {twin} microphone")
+                    ]
+                ),
+            ]
+        );
+        // One ended: the other one stays.
+        s.audio.clear();
+        let camera_only = format!("Camera live to {label}");
+        assert_eq!(
+            live(&s),
+            [(camera_only, vec![format!("deny {twin} camera")])]
+        );
+
+        // Nothing is said that is not known.
+        for view in [ServiceView::Stopped, ServiceView::Connecting] {
+            let menu = tray_menu(view, "windows");
+            assert!(!menu.iter().any(|e| matches!(e, MenuEntry::Submenu { .. })));
+        }
     }
 
     #[test]

@@ -178,7 +178,8 @@ close it, from the next time you show it.
 **Settings > Appearance** has the themes, the text size and the zoom of the app.
 
 Closing the window keeps the connections running. The tray or menu bar icon
-opens it again, and **Quit** there stops everything. To start the app with the
+opens it again, and **Quit** there stops everything. While another computer gets this
+one's camera or microphone, its menu says so and can revoke the access. To start the app with the
 computer, turn on **Settings > Start when I sign in**.
 
 ### From a terminal

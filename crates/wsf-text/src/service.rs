@@ -238,6 +238,7 @@ pub(super) const TEXTS: &[&str] = &[
 
     // Why a line was refused.
     msg!("I/O error: {why}"),
+    msg!("access ended now, but this could not be saved ({why}); it comes back when the service restarts, unless you withdraw it again before"),
     msg!("invalid file {path}: {error}"),
     msg!("configuration error: {why}"),
     msg!("not supported on this platform: {why}"),

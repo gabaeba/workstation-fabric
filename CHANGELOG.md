@@ -11,6 +11,8 @@ publish a version without a section in this file.
 - **Contexts** shows what a switch does before you switch: choose a context, and the page
   draws the monitors as it leaves them and lists what changes on this computer, from what
   to what, and which programs run then. Nothing changes until you press the button.
+- While another computer gets this one's camera or microphone, the menu of the tray or menu
+  bar icon says so at the top, with the name of that computer, and can revoke the access.
 - **Copy here** on the Clipboard page puts an older copy on this computer only. The arrow
   beside it names the devices that share the clipboard, and **Copy and share** sends the
   copy to them. If other devices share by then, nothing is sent until you saw their names.
@@ -42,6 +44,9 @@ publish a version without a section in this file.
 
 ### Fixed
 
+- A permission that was withdrawn while the disk could not be written came back with the
+  next start of the service, and withdrawing it again said that all was well. The error now
+  says so, and asking again saves it. A permission that cannot be saved is no longer given.
 - The sentence under the drawing of the monitors no longer says that the pointer stays
   here when a monitor shows another computer, whose picture it can enter.
 - On a Mac, **Camera** said that it needs OBS Studio until Workstation Fabric was
