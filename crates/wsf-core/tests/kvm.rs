@@ -956,6 +956,38 @@ async fn the_same_peer_comes_back_at_once() {
     b.shutdown().await;
 }
 
+/// A node that stops lets nobody take control any more, although its last
+/// episode is over and the session still there.
+#[tokio::test]
+async fn a_node_that_stops_accepts_no_control() {
+    let raw_id = wsf_core::Identity::generate().unwrap();
+    let (b_home, _) = new_home("rcv");
+    let (b, _) = start_kvm(b_home, "rcv", true, &[raw_id.id()], &[]).await;
+    b.set_allow(raw_id.id(), Capability::Control, true).unwrap();
+    let raw = raw_endpoint();
+    let (conn, _s, _r, _) = raw_session(&raw, &raw_id, b.local_addr()).await.unwrap();
+    let ask = async |episode| -> wsf_core::Result<(InputReply, quinn::RecvStream)> {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        write_frame(&mut send, &StreamOpen::Input { episode }).await?;
+        let reply = read_frame(&mut recv).await?;
+        // The request stays open.
+        std::mem::forget(send);
+        Ok((reply, recv))
+    };
+    let (reply, mut first) = ask(1).await.unwrap();
+    assert_eq!(reply, InputReply::Accepted);
+    let again = async {
+        while !matches!(
+            read_frame(&mut first).await.unwrap(),
+            InputReply::Revoked { .. }
+        ) {}
+        // Refused, or the connection is gone by then.
+        ask(2).await.map(|(reply, _)| reply)
+    };
+    let ((), again) = tokio::join!(b.shutdown(), again);
+    assert!(!matches!(again, Ok(InputReply::Accepted)), "{again:?}");
+}
+
 /// The emergency hotkey holds even when its report never reaches the core
 /// (queue full): the hook trips the lease, the next keepalive tick cannot
 /// renew it and ends the episode. A new episode unlatches it.

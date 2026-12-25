@@ -360,6 +360,7 @@ impl Kind {
     pub fn manager(self) -> Option<&'static str> {
         match self {
             Self::Deb => Some("apt"),
+            Self::Rpm if Path::new("/usr/bin/zypper").exists() => Some("zypper"),
             Self::Rpm => Some("dnf"),
             Self::Pacman => Some("pacman"),
             Self::Nsis | Self::AppImage | Self::App | Self::Archive => None,
@@ -426,28 +427,17 @@ pub fn asset(kind: Kind, target: &str, version: &str) -> Result<Asset, String> {
         }
         (Kind::Deb | Kind::Rpm | Kind::Pacman, LINUX) => {
             // Not `rpm -U`, which Fedora 45 lets install only signed packages.
-            let suse = Path::new("/usr/bin/zypper").exists();
-            let (manager, command, name) = match kind {
-                Kind::Rpm if suse => (
-                    "zypper",
-                    "zypper install --allow-unsigned-rpm",
-                    format!("workstation-fabric-{version}-1.x86_64.rpm"),
-                ),
-                Kind::Rpm => (
-                    "dnf",
-                    "dnf install",
-                    format!("workstation-fabric-{version}-1.x86_64.rpm"),
-                ),
-                Kind::Pacman => (
-                    "pacman",
-                    "pacman -U",
-                    format!("workstation-fabric-{version}-1-x86_64.pkg.tar.zst"),
-                ),
-                _ => (
-                    "apt",
-                    "apt install",
-                    format!("workstation-fabric_{version}_amd64.deb"),
-                ),
+            let manager = kind.manager().unwrap_or_default();
+            let command = match manager {
+                "zypper" => "zypper install --allow-unsigned-rpm",
+                "dnf" => "dnf install",
+                "pacman" => "pacman -U",
+                _ => "apt install",
+            };
+            let name = match kind {
+                Kind::Rpm => format!("workstation-fabric-{version}-1.x86_64.rpm"),
+                Kind::Pacman => format!("workstation-fabric-{version}-1-x86_64.pkg.tar.zst"),
+                _ => format!("workstation-fabric_{version}_amd64.deb"),
             };
             let url = package_url(version, &name)
                 .ok_or_else(|| format!("{} is not a release version", quote(version)))?;

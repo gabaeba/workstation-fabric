@@ -19,7 +19,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{Formats, News, PATIENCE, READ_LIMIT, Selection, ready};
+use super::{Formats, News, PATIENCE, READ_LIMIT, Selection, hang_up, ready};
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
@@ -103,7 +103,10 @@ impl X11 {
             .name("wsf-clipboard".into())
             .spawn(move || {
                 let why = listens.listen();
-                tracing::warn!("the clipboard is not shared any more: X11: {why}");
+                // Not when it was dropped.
+                if listens.news.check().is_ok() {
+                    tracing::warn!("the clipboard is not shared any more: X11: {why}");
+                }
                 listens.news.lose();
             })?;
         Ok(X11 {
@@ -195,6 +198,13 @@ impl X11 {
     fn atom(&self, name: &str) -> Option<Atom> {
         let reply = self.conn.intern_atom(false, name.as_bytes()).ok()?.reply();
         Some(reply.ok()?.atom)
+    }
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        self.owner.news.lose();
+        hang_up(self.owner.conn.stream());
     }
 }
 

@@ -102,6 +102,9 @@ struct Entry {
     source: Option<PathBuf>,
     /// Incoming: the connection it arrives on.
     conn: Option<quinn::Connection>,
+    /// Incoming: nothing of it is on the disk any more, and it waits for the file
+    /// to come again.
+    given_up: bool,
 }
 
 impl Entry {
@@ -112,6 +115,7 @@ impl Entry {
             stop: watch::channel(None).0,
             source: None,
             conn: None,
+            given_up: false,
         }
     }
 
@@ -238,6 +242,7 @@ impl Files {
                 && e.info.direction == Direction::Incoming
                 && e.info.state == TransferState::Running
                 && !e.live()
+                && !e.given_up
         })
     }
 
@@ -329,11 +334,13 @@ impl Node {
             Some(path.to_path_buf()),
         );
         let id = entry.info.id;
-        if st.files.running(peer, Direction::Outgoing) > 0 {
-            let info = st.files.get_mut(id).map(|e| e.info.clone());
-            inner.emit(NodeEvent::Transfer(info.expect("just added")));
-        }
         inner.start_next(&mut st, peer);
+        // If it started, that was announced. Else another one runs, or the
+        // connection just ended.
+        let waits = |e: &&mut Entry| e.info.state == TransferState::Waiting;
+        if let Some(entry) = st.files.get_mut(id).filter(waits) {
+            inner.emit(NodeEvent::Transfer(entry.info.clone()));
+        }
         Ok(id)
     }
 
@@ -480,7 +487,12 @@ impl Inner {
                 && e.conn.as_ref().is_some_and(|c| c.stable_id() != conn)
         };
         for entry in st.files.list.iter_mut().filter(stale) {
-            entry.stop.send_replace(Some(Stop::Replaced));
+            // One that was cancelled stays that.
+            entry.stop.send_if_modified(|stop| {
+                let running = stop.is_none();
+                *stop = stop.or(Some(Stop::Replaced));
+                running
+            });
         }
     }
 
@@ -585,6 +597,10 @@ impl Inner {
     /// computer or its network failed, and then it does not know the file any more:
     /// without a second offer in time the transfer failed.
     async fn given_up(self: &Arc<Self>, id: u32, stop: &mut watch::Receiver<Option<Stop>>) {
+        if let Some(entry) = self.lock().files.get_mut(id) {
+            entry.given_up = true;
+        }
+        self.files_settled.notify_waiters();
         let other = |s: &Option<Stop>| s.is_some_and(|s| s != Stop::Replaced);
         tokio::select! {
             () = self.settled(self.timeouts.handshake, |st| st.files.came_again(id)) => {}

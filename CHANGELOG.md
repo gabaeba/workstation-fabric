@@ -111,6 +111,16 @@ publish a version without a section in this file.
   you import or change one. A theme that you saved before stays as it is.
 - `wsf update --check --json` printed nothing in a build without updates, or without the
   system's certificates. It now prints the report with the reason.
+- A display that you opened on a monitor in the moment after you closed the one before could
+  be lost. A computer that was asked for the same display twice at once could stream it twice.
+- A file sent in the moment a connection ended was missing from the transfers until it started.
+- On Windows, switching to a context again failed for a window that does not get as small as
+  half of the screen, and placing a minimized window on a half brought it to the front.
+- On Linux with Wayland, the wheel over the bar of a window with a picture, or a click at the
+  edge of another monitor, could still go to the other computer in the moment after the pointer
+  left the picture.
+- On Linux, `wsf update` could not unpack the release with a `--home` whose first folder has a
+  colon in its name.
 
 ## [0.6.0] - 2026-12-23
 

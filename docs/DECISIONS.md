@@ -3618,3 +3618,6 @@ Where there was a choice:
 13. **Of the service's texts, one that has words in front is the outer one.** A text that begins
     with a name, a path or a number would take the words before it for a part of that. Rejected:
     marking the texts that hold others by hand, which the next one would miss.
+14. **A suspicion of the audit was repaired only after a test showed it.** What is left is listed
+    in PROGRESS. A window that is where it belongs counts as placed even if it is larger, since a
+    program can give it a least size; the context then says that it kept its size.

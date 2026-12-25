@@ -417,7 +417,15 @@ impl Background {
 
     /// `wsf console <words>` with `input` on its standard input.
     fn console_with(&self, words: &[&str], input: &str) -> std::process::Child {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_wsf"))
+        let mut child = self.console_open(words);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        child
+    }
+
+    /// `wsf console <words>`, which can still be typed to.
+    fn console_open(&self, words: &[&str]) -> std::process::Child {
+        Command::new(env!("CARGO_BIN_EXE_wsf"))
             .arg("--home")
             .arg(&self.0)
             .arg("console")
@@ -426,10 +434,22 @@ impl Background {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("run wsf console");
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(input.as_bytes()).unwrap();
-        child
+            .expect("run wsf console")
+    }
+
+    /// Waits until what `wsf console <words>` says fits.
+    fn until(&self, words: &[&str], fits: impl Fn(&str) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !fits(&self.says(words)) {
+            assert!(Instant::now() < deadline, "{}", self.says(words));
+        }
+    }
+
+    /// The address it listens on.
+    fn address(&self) -> String {
+        let status = self.says(&["status"]);
+        let line = status.lines().find_map(|l| l.strip_prefix("listening "));
+        line.unwrap().split(' ').next().unwrap().to_string()
     }
 
     fn says(&self, words: &[&str]) -> String {
@@ -469,13 +489,12 @@ fn one_command_says_how_it_ended() {
 
     // Each shows the code and asks. The window has to be open before the other asks.
     let accepting = b.console_with(&["accept", "30"], "y\n");
+    b.until(&["diagnostics"], |text| {
+        text.contains("pairing window open")
+    });
     let deadline = Instant::now() + WAIT;
-    while !b.says(&["diagnostics"]).contains("pairing window open") {
-        assert!(Instant::now() < deadline, "no window");
-    }
     // Another pairing of the same service that fails is not the end of that one.
-    let a_addr = word(&a.says(&["status"]), "listening ");
-    let refused = b.fails(&["pair", &a_addr]);
+    let refused = b.fails(&["pair", &a.address()]);
     assert!(refused.contains("pairing failed: "), "{refused}");
     let paired = loop {
         let asked = a.console_with(&["pair", &b_addr], "y\n");
@@ -545,6 +564,38 @@ fn one_command_says_how_it_ended() {
     );
     let unpaired = b.says(&["unpair", &a_id]);
     assert!(unpaired.starts_with("unpaired "), "{unpaired}");
+}
+
+/// While the user of one device still compares the codes, the same service pairs with
+/// another one. Each command ends with its own pairing.
+#[test]
+fn pairings_that_overlap_end_on_their_own() {
+    let [a, slow, quick] = ["two-a", "two-slow", "two-quick"].map(Background::start);
+    let open = |text: &str| text.contains("pairing window open");
+    let asks = |text: &str| text.contains("does it match the other device?");
+    let mut accepting = slow.console_open(&["accept", "30"]);
+    slow.until(&["diagnostics"], open);
+    let mut first = a.console_with(&["pair", &slow.address()], "y\n");
+    let said = BufReader::new(first.stdout.take().unwrap()).lines();
+    let mut said = said.map(Result::unwrap);
+    assert!(said.any(|line| asks(&line)), "it ended without a code");
+    // Without a command it shows a code that nobody answered yet.
+    a.until(&[], |text| !asks(text));
+
+    let other = quick.console_with(&["accept", "30"], "y\n");
+    quick.until(&["diagnostics"], open);
+    let second = a.console_with(&["pair", &quick.address()], "y\n");
+    for done in [second, other] {
+        let done = done.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&done.stdout).into_owned();
+        assert!(done.status.success(), "{out}");
+    }
+
+    let mut answer = accepting.stdin.take().unwrap();
+    answer.write_all(b"y\n").unwrap();
+    assert!(accepting.wait().unwrap().success());
+    let ended = said.any(|line| line.starts_with("pairing succeeded with "));
+    assert!(ended && first.wait().unwrap().success());
 }
 
 #[test]

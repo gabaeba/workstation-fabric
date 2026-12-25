@@ -680,11 +680,13 @@ async fn supervise_view(
             break attempt;
         }
         if let Some(forget) = attempt.closed {
-            if forget
-                && let On::Monitor(monitor) = view.on
-                && let Err(e) = inner.unview(&monitor)
-            {
-                warn!("cannot forget a closed display: {e}");
+            if forget && let On::Monitor(monitor) = view.on {
+                let mut st = inner.lock();
+                // Another display may have taken its place since.
+                let last = st.views.get(&id).is_some_and(|v| v.cancel.is_some());
+                if last && let Err(e) = st.layout.unview(&monitor) {
+                    warn!("cannot forget a closed display: {e}");
+                }
             }
             break attempt;
         }
@@ -1285,15 +1287,22 @@ impl Inner {
         cancel: oneshot::Sender<DisplayEnd>,
     ) -> Result<u64, DisplayReject> {
         // The viewer asks again after an end that this side may not know of.
-        let replaced = self.once(|st| {
-            let same = |s: &Source| s.peer == peer && s.slot == request.slot;
-            st.end_sources(DisplayEnd::Stopped, same);
-            !st.sources.values().any(same)
-        });
-        let replaced = timeout(self.timeouts.display_open, replaced).await;
-        replaced.map_err(|_| DisplayReject::Failed)?;
-
-        let mut st = self.lock();
+        let slot = request.slot;
+        let same = |s: &Source| s.peer == peer && s.slot == slot;
+        let deadline = Instant::now() + self.timeouts.display_open;
+        let mut st = loop {
+            let replaced = self.once(|st| {
+                st.end_sources(DisplayEnd::Stopped, same);
+                !st.sources.values().any(same)
+            });
+            let replaced = tokio::time::timeout_at(deadline, replaced).await;
+            replaced.map_err(|_| DisplayReject::Failed)?;
+            // Another request of the same may have come in between.
+            let st = self.lock();
+            if !st.sources.values().any(same) {
+                break st;
+            }
+        };
         let able = match request.target {
             DisplayTarget::Virtual(_) => self.can_extend,
             DisplayTarget::Screen(_) => self.can_stream,

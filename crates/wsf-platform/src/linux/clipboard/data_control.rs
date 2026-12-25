@@ -13,7 +13,7 @@ use wayland_client::{
 };
 use wsf_core::{Clipboard, Error, Result};
 
-use super::{Formats, LinuxClipboard, News, Selection, give, read_pipe};
+use super::{Formats, LinuxClipboard, News, Selection, give, hang_up, read_pipe};
 
 /// How long the compositor may take to answer at the start.
 const ANSWER: Duration = Duration::from_secs(5);
@@ -107,6 +107,12 @@ macro_rules! data_control {
             impl Control {
                 fn flush(&self) -> Result<()> {
                     self.connection.flush().map_err(|e| failed("the clipboard", e))
+                }
+            }
+
+            impl Drop for Control {
+                fn drop(&mut self) {
+                    hang_up(self.connection.backend().poll_fd());
                 }
             }
 

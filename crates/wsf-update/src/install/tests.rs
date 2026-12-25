@@ -50,6 +50,30 @@ impl Transport for Nobody {
     }
 }
 
+/// GNU `tar` takes what is before a colon for the name of another computer, and the folder
+/// given with `--home` can have one.
+#[cfg(unix)]
+#[test]
+fn an_archive_in_a_folder_with_a_colon_is_unpacked() {
+    let dir = temp_dir("colon");
+    fill(&dir, &[("home:1/one.txt", "one")]);
+    std::fs::create_dir(dir.join("into")).unwrap();
+    let run = |(program, args): Argv| {
+        let mut command = std::process::Command::new(program);
+        let out = command.args(args).current_dir(&dir).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let pack = ["-czf", "./home:1/a.tar.gz", "-C", "./home:1", "one.txt"];
+    run((tar(), pack.map(OsString::from).into()));
+    run(tar_command(
+        &tar(),
+        Path::new("home:1/a.tar.gz"),
+        Path::new("into"),
+    ));
+    assert_eq!(contents(&dir.join("into")), [s("one.txt", "one")]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn each_program_is_run_by_its_absolute_path_with_fixed_arguments() {
     let dir = temp_dir("argv");
@@ -516,6 +540,8 @@ fn nothing_is_asked_before_the_place_is_found() {
         prepare_for(target, &Nobody, feed, &this, key).unwrap_err()
     };
     let plain = installed(Kind::Archive, &exe, &downloads);
+    let rpm = Kind::Rpm.manager().unwrap();
+    let rpm = format!("{rpm} manages this copy: download https://");
     for (kind, target, why) in [
         (
             Kind::AppImage,
@@ -526,7 +552,7 @@ fn nothing_is_asked_before_the_place_is_found() {
         (Kind::Archive, WINDOWS, "no archive's install-kind beside"),
         (Kind::Archive, LINUX_ARM, "no archive's install-kind beside"),
         (Kind::Deb, LINUX, "apt manages this copy: download https://"),
-        (Kind::Rpm, LINUX, "dnf manages this copy: download https://"),
+        (Kind::Rpm, LINUX, &rpm),
         (
             Kind::Pacman,
             LINUX,

@@ -1002,6 +1002,28 @@ async fn a_display_whose_window_is_closed_on_purpose_stays_closed() {
     pair.stop().await;
 }
 
+/// A display that is asked for in the moment after the window before it was closed
+/// for good is not forgotten with that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_display_after_a_closed_one_stays() {
+    let pair = Pair::new(&[Capability::Extend]).await;
+    pair.showing().await;
+    // The moment is some microseconds after the window is gone.
+    for wait in 0..30 {
+        *pair.log.dismissed.lock().unwrap() = Some(true);
+        while pair.log.windows.load(Ordering::SeqCst) > 0 {
+            std::hint::spin_loop();
+        }
+        *pair.log.dismissed.lock().unwrap() = None;
+        let gone = std::time::Instant::now();
+        while gone.elapsed() < Duration::from_micros(wait * 6) {
+            std::hint::spin_loop();
+        }
+        pair.showing().await;
+    }
+    pair.stop().await;
+}
+
 #[tokio::test]
 async fn failing_adapters_end_the_stream_and_it_is_tried_again() {
     let pair = Pair::new(&[Capability::Extend]).await;
@@ -1332,6 +1354,54 @@ async fn media_connections_are_matched_to_their_request() {
     assert_eq!(refusal(&media).await, close::DONE);
     assert_eq!(log.windows.load(Ordering::SeqCst), 0);
     viewer.shutdown().await;
+}
+
+/// Requests for the same slot that come at the same moment have one stream at a
+/// time, like requests that come one after another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_for_one_slot_at_once_get_one_stream() {
+    let raw_id = Identity::generate().unwrap();
+    let log = Arc::new(Log::default());
+    let (home, _) = new_home("source");
+    let (source, _) = start_source(home, raw_id.id(), &log).await;
+    let extend = Capability::Extend;
+    source.set_allow(raw_id.id(), extend, true).unwrap();
+    let raw = raw_endpoint();
+    let (session, _send, _recv, _) = raw_session(&raw, &raw_id, source.local_addr())
+        .await
+        .unwrap();
+    for round in 0..200 {
+        let ask = |n: u32| {
+            let session = session.clone();
+            let request = StreamOpen::Display(DisplayRequest {
+                stream: round * 3 + n,
+                slot: 0,
+                target: VIRTUAL,
+                decoders: SyntheticViewer::default().decoders(),
+            });
+            tokio::spawn(async move {
+                let (mut send, mut recv) = session.open_bi().await.unwrap();
+                write_frame(&mut send, &request).await.unwrap();
+                // One that another took over from may hear of its end first.
+                let _: DisplayReply = read_frame(&mut recv).await.unwrap();
+                (send, recv)
+            })
+        };
+        let mut streams = Vec::new();
+        for asked in [ask(0), ask(1), ask(2)] {
+            streams.push(asked.await.unwrap());
+        }
+        let now = source.displays();
+        assert!(now.len() <= 1, "round {round}: {now:?}");
+        drop(streams);
+        let ended = async {
+            while !source.displays().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(WAIT, ended).await.unwrap();
+    }
+    source.shutdown().await;
 }
 
 /// A raw viewer: what the source refuses and how many streams it allows.

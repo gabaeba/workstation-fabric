@@ -486,6 +486,12 @@ fn each_install_kind_updates_from_its_own_release_file() {
     let linux = "x86_64-unknown-linux-gnu";
     let arm = "aarch64-unknown-linux-gnu";
     let mac = "aarch64-apple-darwin";
+    // The tests also run on openSUSE.
+    let (rpm, install) = match Path::new("/usr/bin/zypper").exists() {
+        true => ("zypper", "zypper install --allow-unsigned-rpm"),
+        false => ("dnf", "dnf install"),
+    };
+    assert_eq!(Kind::Rpm.manager(), Some(rpm));
     let expected = [
         (Kind::Nsis, windows, download("workstation-fabric_0.2.0_x64-setup.exe")),
         (
@@ -513,10 +519,10 @@ fn each_install_kind_updates_from_its_own_release_file() {
             Kind::Rpm,
             linux,
             Ok(Asset::Notice {
-                manager: "dnf",
+                manager: rpm,
                 name: "workstation-fabric-0.2.0-1.x86_64.rpm".into(),
                 url: "https://github.com/gabaeba/workstation-fabric/releases/download/v0.2.0/workstation-fabric-0.2.0-1.x86_64.rpm".into(),
-                command: "sudo dnf install ./workstation-fabric-0.2.0-1.x86_64.rpm".into(),
+                command: format!("sudo {install} ./workstation-fabric-0.2.0-1.x86_64.rpm"),
             }),
         ),
         (

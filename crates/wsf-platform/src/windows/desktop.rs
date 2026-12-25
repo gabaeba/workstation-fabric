@@ -33,7 +33,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS,
+    IsIconic, IsWindowVisible, IsZoomed, SW_MAXIMIZE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
     SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WS_CAPTION, WS_EX_TOOLWINDOW,
     WS_POPUP,
 };
@@ -132,7 +132,7 @@ impl Desktop for WindowsDesktop {
             // this one.
             unsafe {
                 if IsIconic(window).as_bool() || IsZoomed(window).as_bool() {
-                    let _ = ShowWindowAsync(window, SW_RESTORE);
+                    let _ = ShowWindowAsync(window, SW_SHOWNOACTIVATE);
                 }
                 let (width, height) = (target.right - target.left, target.bottom - target.top);
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
@@ -148,19 +148,27 @@ impl Desktop for WindowsDesktop {
             let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
             (work.left..work.right).contains(&x) && (work.top..work.bottom).contains(&y)
         };
-        let moved = windows.iter().zip(&before).filter(|(w, before)| {
-            let after = window_rect(**w);
-            let at_target = after.is_some_and(|r| match area {
-                Area::Full => inside(&r),
-                _ => same_rect(&r, &target),
-            });
-            at_target || (after.is_some() && !same_opt(&after, before))
-        });
-        let moved = moved.count();
+        let (mut moved, mut not_sized) = (0, 0);
+        for (window, before) in windows.iter().zip(&before) {
+            let Some(after) = window_rect(*window) else {
+                continue;
+            };
+            // A program can give its window a least size, and then it is there
+            // all the same, also when it was before.
+            let there = match area {
+                Area::Full => inside(&after),
+                _ => (after.left, after.top) == (target.left, target.top),
+            };
+            if there || !same_opt(&Some(after), before) {
+                moved += 1;
+                let sized = area == Area::Full || same_size(&after, &target);
+                not_sized += usize::from(!sized);
+            }
+        }
         match windows.len() - moved {
             0 => Ok(Placed::Moved {
                 windows: moved,
-                not_sized: 0,
+                not_sized,
             }),
             stuck => Err(Error::Desktop(format!(
                 "{stuck} of its {} windows did not move; it may run as administrator, and a window of a program that does cannot be moved from here",
@@ -332,6 +340,11 @@ fn window_rect(window: HWND) -> Option<RECT> {
 
 fn same_rect(a: &RECT, b: &RECT) -> bool {
     (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+}
+
+fn same_size(a: &RECT, b: &RECT) -> bool {
+    let size = |r: &RECT| (r.right - r.left, r.bottom - r.top);
+    size(a) == size(b)
 }
 
 fn same_opt(a: &Option<RECT>, b: &Option<RECT>) -> bool {

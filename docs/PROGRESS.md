@@ -288,8 +288,8 @@ Left to check by hand:
 ## Repairs after the bug hunt (2026-12-25)
 
 An audit on 2026-12-24 proved 35 bugs and 3 unsteady tests, on Windows and with the parts
-of the Linux code that every OS compiles. Each repair has a test that failed before it. Choices are
-in D97.
+of the Linux code that every OS compiles. Each repair has a test that failed before it, unless the
+table says that it has none. Choices are in D97.
 
 | Area | Status | Evidence |
 |---|---|---|
@@ -307,6 +307,25 @@ in D97.
 | Themes, and the monitor of a display after a change of scale or of the main monitor | Tested in simulation | Unit tests of `appearance` over 128 shades of a theme's text, with all built-in themes accepted as before; model tests of `wsf-app`. The window was not opened |
 | The language of errors from the start of the app | Implemented | The saved language is read before the service is reached. No test reaches the start itself |
 | Video: parameter sets, unit headers, frame numbers, slice headers, empty windows | Done in simulation | Unit tests of `bitstream`, `h264`, `h264::dpb` and `picture`. No GPU was used |
+| A display after a closed one, two requests for one display, a file sent as the connection ends | Done in simulation | `tests/display.rs` and `tests/files.rs` on several threads, 5, 10 and 5 runs that all failed before |
+| Placing a window with a least size, or a minimized one | Done on Windows, on a desktop of its own | `tests/windows_desktop.rs`: a window that takes three quarters of the screen, on both halves twice. It is not activated any more |
+| The clipboard of a program that lets go of it on Linux | Done in simulation | `two_programs_share_the_clipboard` with a private sway, X server and KWin: the content, the thread and the connection go too |
+| The wheel and clicks beside a picture on Wayland | Done in simulation | Unit test of `linux_edge` |
+| Unpacking a release below a folder with a colon; the package manager on openSUSE | Done in simulation | Tests of `wsf-update` in WSL, also with a stand-in for `/usr/bin/zypper` |
+
+The audit also named what it could not show. These are still suspicions, and nothing was changed
+for them:
+
+- macOS: a text cut inside a character by `substringToIndex`, the memory order of the ring in the
+  microphone plug-in on Apple Silicon, the order of position and size when a window is placed, and
+  a Caps Lock that was read once at the start. They need a Mac.
+- Windows: a decoder that keeps more than one picture back at the start, the last cursor that
+  stays in a picture after access to the screen was lost, and the declared version and the wake from
+  sleep of the display driver. They need a GPU, two monitors and a test machine for the driver.
+- A change by another program in the moment the Linux clipboard is written. The node compares the
+  content before it sends a change, so nothing should go out twice; no test shows either.
+- The word that a display was replaced, told after the first word of the new one: not once in 727
+  tries.
 
 ## The Windows programs without the Visual C++ runtime (2026-12-22)
 

@@ -231,13 +231,25 @@ impl Edge {
         events
     }
 
+    /// Whether what is captured here can be for a peer. One that is controlled
+    /// through a picture meanwhile gets nothing from here.
+    fn is_ours(&self) -> bool {
+        matches!(self.state, State::Asked { .. } | State::Away { .. })
+    }
+
     pub fn key(&mut self, usage: u16, down: bool) -> Option<Captured> {
+        if matches!(self.state, State::Refused { .. }) {
+            return None;
+        }
         let event = self.filter.key(usage, down, &self.lease).report;
         self.repeat.note(event);
         event
     }
 
     pub fn button(&mut self, button: Button, down: bool) -> Option<Captured> {
+        if !self.is_ours() {
+            return None;
+        }
         // Only what goes to the peer: the core would else take a button that
         // was pressed here for one that is still held.
         let verdict = self.filter.button(button, down, &self.lease);
@@ -246,6 +258,9 @@ impl Edge {
 
     /// In 1/120 notches, positive right and up.
     pub fn scroll(&mut self, dx: i32, dy: i32) -> Option<Captured> {
+        if !self.is_ours() {
+            return None;
+        }
         self.filter.scroll(dx, dy, &self.lease).report
     }
 
@@ -286,7 +301,7 @@ impl Edge {
     /// The desktop took the input back by itself: its own shortcut for that,
     /// the lock screen. Control ends if a peer has it.
     pub fn taken(&mut self) -> Option<Captured> {
-        let held = self.is_held() && !matches!(self.state, State::Refused { .. });
+        let held = self.is_ours();
         self.end();
         held.then(|| self.filter.interrupt(&self.lease).report)
             .flatten()
@@ -553,12 +568,15 @@ impl Over {
         event
     }
 
+    /// What is over the bar of the window is not over the picture.
     pub fn button(&mut self, button: Button, down: bool) -> Option<Captured> {
+        self.at?;
         self.filter.button(button, down, &self.lease).report
     }
 
     /// In 1/120 notches, positive right and up.
     pub fn scroll(&mut self, dx: i32, dy: i32) -> Option<Captured> {
+        self.at?;
         self.filter.scroll(dx, dy, &self.lease).report
     }
 }
@@ -1124,6 +1142,30 @@ mod tests {
         shown.motion(500.0, 300.0);
         assert!(near(shown.peer, 1000, 600), "{:?}", shown.peer);
         assert!(shown.ended.is_empty() && shown.over.is_away());
+    }
+
+    /// While a peer is controlled through a picture, the wheel over the bar of its
+    /// window, and a click or the wheel on a strip at the edge of a screen, are not
+    /// the peer's.
+    #[test]
+    fn only_what_is_over_the_picture_goes_to_the_peer() {
+        let mut shown = Shown::new();
+        // Near the upper edge, where the peer has nothing.
+        shown.enter(900.0, 5.0);
+        assert!(shown.over.scroll(0, 120).is_some());
+        let events = shown.over.leave();
+        shown.report(events);
+        assert!(shown.lease.active(), "another picture may get the pointer");
+        assert_eq!(shown.over.scroll(0, 120), None);
+        assert_eq!(shown.over.button(Button::Left, true), None);
+        let mut strip = Edge::new(shown.lease.clone());
+        // Also in the moment until it gives the input back.
+        for _ in 0..2 {
+            assert_eq!(strip.button(Button::Left, true), None);
+            assert_eq!(strip.scroll(0, 120), None);
+            assert!(strip.enter((1920, 300)).is_empty());
+        }
+        assert_eq!(strip.key(4, true), None);
     }
 
     #[test]

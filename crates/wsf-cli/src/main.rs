@@ -897,8 +897,11 @@ async fn finish_pairing(client: &mut Client<wsf_platform::ipc::ClientStream>) ->
                         input.get_or_insert_with(stdin_lines);
                         pending = Some(p.id);
                     }
+                    // A service asks one thing at a time. Once this was answered, another
+                    // may be asked while the other device decides.
                     Event::Pairing { prompt: Some(_) } => {
-                        anyhow::ensure!(peer.is_none(), "another pairing took the place of this one");
+                        let answered = pending.is_none();
+                        anyhow::ensure!(answered, "another pairing took the place of this one");
                     }
                     _ => {}
                 }

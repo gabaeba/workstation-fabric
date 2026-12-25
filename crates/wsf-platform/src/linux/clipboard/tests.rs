@@ -64,4 +64,23 @@ fn two_programs_share_the_clipboard() {
             std::mem::swap(&mut a, &mut b);
         }
     }
+    // One that is dropped takes its content, its thread and its connection along.
+    let before = b.changes();
+    a.write(&Clip::text("not for long")).unwrap();
+    assert!(next(b.as_mut(), before).is_some());
+    let before = b.changes();
+    drop(a);
+    assert!(next(b.as_mut(), before).is_none());
+    let start = Instant::now();
+    while listening() > 1 {
+        assert!(start.elapsed() < Duration::from_secs(5), "a thread is left");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The threads of this process that listen to a clipboard.
+fn listening() -> usize {
+    let tasks = std::fs::read_dir("/proc/self/task").unwrap().flatten();
+    let names = tasks.filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok());
+    names.filter(|name| name.trim() == "wsf-clipboard").count()
 }

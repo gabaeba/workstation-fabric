@@ -851,6 +851,43 @@ async fn a_file_put_in_the_reserved_place_is_never_replaced() {
 
 /// Files queued for a device wait while its connection is down and go when
 /// it is back, instead of failing one by one.
+/// A file sent in the moment between the end of a connection and its removal
+/// waits for the next one, and is announced like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_sent_as_the_connection_ends_is_announced() {
+    let raw = Identity::generate().unwrap();
+    let (home, _) = new_home("send-late");
+    trust(&home, raw.id());
+    let source = temp_home("source");
+    let path = source.join("notes.txt");
+    std::fs::write(&path, b"notes").unwrap();
+    let disk = Arc::new(StandInDisk::default());
+    let node = Node::start(file_config(home, "send-late", &source, &disk, &[]))
+        .await
+        .unwrap();
+    let endpoint = raw_endpoint();
+    let mut late = 0;
+    // The moment comes within a millisecond of the end, on another thread.
+    for wait in 0..300 {
+        let session = raw_session_minor(&endpoint, &raw, node.local_addr(), 4);
+        let session = session.await.unwrap();
+        session.0.close(close::DONE, b"");
+        let mut events = node.subscribe();
+        let closed = std::time::Instant::now();
+        while closed.elapsed() < Duration::from_micros(wait * 4) {
+            std::hint::spin_loop();
+        }
+        if let Ok(id) = node.send_file(raw.id(), &path) {
+            let mut told = std::iter::from_fn(|| events.try_recv().ok());
+            let told = told.any(|e| matches!(e, NodeEvent::Transfer(t) if t.id == id));
+            late += usize::from(!told);
+            let _ = node.cancel_transfer(id);
+        }
+    }
+    assert_eq!(late, 0, "files that nobody heard of");
+    node.shutdown().await;
+}
+
 #[tokio::test]
 async fn queued_files_wait_for_the_connection() {
     let pair = Pair::start(true, true).await;
@@ -1053,12 +1090,25 @@ async fn a_file_cut_off_by_another_session_failed_unless_it_comes_again() {
             assert_eq!(done, FileDone::Saved);
             TransferState::Saved
         } else {
+            // Another file does not wait for that.
+            let (reply, _send, _recv) = Liar::offer_on(&new.0, "other.txt", 3).await;
+            assert_eq!(reply, FileReply::Accepted);
+            let first = node
+                .files()
+                .transfers
+                .into_iter()
+                .find(|t| t.name == "notes.txt");
+            assert_eq!(first.unwrap().state, TransferState::Running);
             TransferState::Failed(Problem::Disconnected)
         };
-        let states = || node.files().transfers.into_iter().map(|t| t.state);
+        let states = || {
+            let transfers = node.files().transfers.into_iter();
+            transfers.filter(|t| t.name == "notes.txt").map(|t| t.state)
+        };
         until(&mut events, "its end", || states().all(|s| s.is_finished())).await;
         assert_eq!(states().collect::<Vec<_>>(), [expected]);
-        assert_eq!(names(&folder).len(), usize::from(comes_again));
+        let saved = names(&folder).iter().any(|name| name == "notes.txt");
+        assert_eq!(saved, comes_again);
         node.shutdown().await;
     }
 }

@@ -11,7 +11,9 @@ mod x11;
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -126,6 +128,14 @@ pub fn clipboard() -> Result<Box<dyn Clipboard>> {
         },
         Some(SessionKind::X11) => x11(),
         None => Err(no_session()),
+    }
+}
+
+/// Ends a connection, so that the thread that waits on it stops and lets go of it.
+/// Else the clipboard would stay ours after everything here is dropped.
+fn hang_up(socket: impl AsFd) {
+    if let Ok(socket) = socket.as_fd().try_clone_to_owned() {
+        let _ = UnixStream::from(socket).shutdown(Shutdown::Both);
     }
 }
 

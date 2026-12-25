@@ -312,7 +312,8 @@ pub fn tar_command(tar: &Path, archive: &Path, into: &Path) -> Argv {
     let args = [
         "--no-same-owner".into(),
         "-xf".into(),
-        archive.into(),
+        // GNU tar takes `name:` in front of the first slash for another computer.
+        Path::new(".").join(archive).into(),
         "-C".into(),
         into.into(),
     ];

@@ -231,7 +231,7 @@ impl Dispatch<WlPointer, ()> for State {
                 button,
                 state: WEnum::Value(pressed),
                 ..
-            } if state.over.is_over() => {
+            } => {
                 let down = pressed == ButtonState::Pressed;
                 let event = button_of(button).and_then(|b| state.over.button(b, down));
                 state.report(event);
