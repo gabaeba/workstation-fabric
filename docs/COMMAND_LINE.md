@@ -236,6 +236,9 @@ wsf update --check          # only reports
 wsf identity reset --yes    # deletes this device's identity and all its pairings
 ```
 
+With `--json` it prints a report for scripts, also when the check fails or the build has no
+updates; the exit code is 1 then.
+
 Close the app before `wsf update`. It stops the background service while it
 replaces the files. [SECURITY.md](SECURITY.md) describes how updates are checked.
 

@@ -301,6 +301,8 @@ in D97.
 | Long texts on the clipboard | Windows: done, on the clipboard of a private window station. Linux: done in simulation | `tests/windows_clipboard.rs` and the unit tests of `linux_clip`: texts at the limit and just over it with CRLF, in UTF-16 and cut inside a letter |
 | Pause, Num Lock, PrintScreen with Alt, Break, media keys on Windows | Done in simulation | Unit tests of `windows` with the events of the hook and the inputs for `SendInput`. Not typed on a keyboard |
 | Two pictures of one peer on Wayland | Done in simulation | Unit test of `linux_edge` with the real controller, with the two windows hearing of the pointer in either order. Not on a desktop |
+| Events from during the start of the service | Done on Windows | `tests/demo.rs` with 250 ms added before the service listened to its node, 3 of 3 in debug and release builds, which failed each time before; `tests/node.rs` for a node with somebody who listens before it starts |
+| `pair` and `accept` beside each other, `listen` after a refusal, notifications of a second copy, words of a context line, the report as JSON | Done in simulation | `tests/demo.rs` with two services, `tests/audio.rs`, unit tests of `clip_notice` and `commands`. No notification was looked at |
 | Video: parameter sets, unit headers, frame numbers, slice headers, empty windows | Done in simulation | Unit tests of `bitstream`, `h264`, `h264::dpb` and `picture`. No GPU was used |
 
 ## The Windows programs without the Visual C++ runtime (2026-12-22)

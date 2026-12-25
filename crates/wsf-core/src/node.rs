@@ -200,6 +200,10 @@ pub struct NodeConfig {
     /// Where received files go unless `files.json` names a folder. `None`
     /// (the default): no receiving folder, so every file is refused.
     pub default_folder: Option<PathBuf>,
+    /// Where the node's events go. Peers connect while [`Node::start`] still
+    /// runs: subscribe here before it to miss nothing, or later with
+    /// [`Node::subscribe`].
+    pub events: broadcast::Sender<NodeEvent>,
 }
 
 impl NodeConfig {
@@ -223,6 +227,7 @@ impl NodeConfig {
             key_store: None,
             disk: Arc::new(StandInDisk::default()),
             default_folder: None,
+            events: broadcast::channel(256).0,
         }
     }
 }
@@ -638,7 +643,7 @@ impl Node {
             session_client,
             pair_client,
             media_client,
-            events: broadcast::channel(256).0,
+            events: cfg.events,
             state: Mutex::new(State {
                 trust,
                 sessions: HashMap::new(),

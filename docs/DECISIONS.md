@@ -3605,3 +3605,11 @@ Where there was a choice:
 9. **The clipboard adapters read more than the limit and count afterwards**: twice as many
    UTF-16 units on Windows, four times the bytes on Linux, where a line end can take that many.
    Whatever is longer is over the limit in any form.
+10. **Whoever starts a node subscribes before it.** `NodeConfig` has the channel of the events,
+    so nothing that happens during the start is missed or told twice. Rejected: making up
+    `Connected` events for the sessions found afterwards, which could come twice.
+11. **`pair` and `accept` wait for their own attempt** through the request that every command has
+    for that (D89), and after the codes for the line that names their peer. Before, any line
+    about a failed pairing ended them.
+12. **A copy made again is told again, one that only moved up is not.** The entry keeps its
+    number, which the app's pictures go by. What tells them apart is that a copy was made here.

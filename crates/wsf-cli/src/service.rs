@@ -131,7 +131,8 @@ impl Service {
 
     /// Shows a pairing that reached the code comparison. An unanswered
     /// older one is rejected.
-    pub fn prompt(&self, pending: PendingPairing, initiated: bool) {
+    /// Returns its number.
+    pub fn prompt(&self, pending: PendingPairing, initiated: bool) -> u64 {
         let prompt = {
             let mut st = self.state();
             st.last_prompt += 1;
@@ -156,6 +157,7 @@ impl Service {
             prompt: Some(prompt),
         });
         self.changed();
+        id
     }
 
     /// Rejects and removes the prompt `id` if it is still the pending one.
@@ -184,10 +186,10 @@ impl Service {
 
     /// Answers the pending prompt `id`; any other id changes nothing.
     pub fn answer(&self, id: u64, accept: bool) -> Result<(), String> {
-        let pending = {
+        let (prompt, pending) = {
             let mut st = self.state();
             match st.prompt.take() {
-                Some((prompt, pending)) if prompt.id == id => pending,
+                Some((prompt, pending)) if prompt.id == id => (prompt, pending),
                 other => {
                     st.prompt = other;
                     return Err(format!("no pairing prompt {id} is waiting for an answer"));
@@ -198,9 +200,10 @@ impl Service {
         self.changed();
         let svc = self.clone();
         tokio::spawn(async move {
+            let with = format!("with {} {}", prompt.peer.short(), prompt.name);
             let text = match pending.decide(accept).await {
-                Ok(peer) => format!("pairing succeeded with {} {}", peer.id.short(), peer.name),
-                Err(e) => format!("pairing failed: {e}"),
+                Ok(_) => format!("pairing succeeded {with}"),
+                Err(e) => format!("pairing failed {with}: {e}"),
             };
             svc.line(LineKind::Pairing, text);
             svc.changed();

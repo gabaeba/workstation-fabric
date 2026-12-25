@@ -611,6 +611,10 @@ async fn serve(
         default_folder: wsf_platform::files::downloads_dir(),
         ..NodeConfig::new(home.clone())
     };
+    // Before the start: a peer may connect before it returns.
+    let subscribe = || cfg.events.subscribe();
+    let (for_lines, for_wake, for_addresses) = (subscribe(), subscribe(), subscribe());
+    let for_notices = settings.notices.then(subscribe);
     let node = Arc::new(Node::start(cfg).await?);
     // The node holds the home lock now, so a socket left there is stale.
     let listener = wsf_platform::ipc::listen(&home).context("cannot open the control channel")?;
@@ -622,14 +626,13 @@ async fn serve(
     running.capture = capture.is_some();
     let svc = Service::new(node.clone(), home.clone(), settings, running, permissions);
     let events = svc.subscribe();
-    let forward = tokio::spawn(svc.clone().forward_node_events(node.subscribe()));
+    let forward = tokio::spawn(svc.clone().forward_node_events(for_lines));
     let poll = needs_screens.then(|| tokio::spawn(poll_screens(svc.clone(), args.test_display)));
     let awake = tokio::spawn(keep_awake(svc.clone()));
-    let wake = tokio::spawn(wake_display(svc.clone(), node.subscribe()));
-    let notices = settings
-        .notices
-        .then(|| tokio::spawn(clip_notice::show(node.clone(), node.subscribe(), home)));
-    let addresses = tokio::spawn(learn_addresses(node.clone(), node.subscribe()));
+    let wake = tokio::spawn(wake_display(svc.clone(), for_wake));
+    let notices =
+        for_notices.map(|events| tokio::spawn(clip_notice::show(node.clone(), events, home)));
+    let addresses = tokio::spawn(learn_addresses(node.clone(), for_addresses));
     let control = tokio::spawn(accept_clients(listener, svc.clone()));
     println!("listening {}", node.local_addr());
     println!("id {} {}", node.id(), node.name());
@@ -749,18 +752,18 @@ async fn run_console(svc: &Service, mut events: broadcast::Receiver<Event>) {
 }
 
 /// The console line of the words that the terminal passed on. One that held spaces was in quotes
-/// there, so it is again; a single one is a whole line.
+/// there, or was empty, so it is again; a single one is a whole line.
 fn console_line(words: &[String]) -> String {
     if let [line] = words {
         return line.clone();
     }
-    let quoted =
-        words.iter().map(
-            |word| match word.contains(char::is_whitespace) && !word.contains('"') {
-                true => format!("\"{word}\""),
-                false => word.clone(),
-            },
-        );
+    let bare = |word: &str| word.contains('"') || !word.contains(char::is_whitespace);
+    let quoted = words
+        .iter()
+        .map(|word| match bare(word) && !word.is_empty() {
+            true => word.clone(),
+            false => format!("\"{word}\""),
+        });
     quoted.collect::<Vec<_>>().join(" ")
 }
 
@@ -855,9 +858,15 @@ async fn console_client(home: &Path, line: &str) -> Result<()> {
 /// How long two devices may take to connect once they are paired.
 const CONNECTED: Duration = Duration::from_secs(10);
 
-/// Shows the code of the pairing that this client asked for, asks whether it matches, and waits
-/// for the end, and for the connection, which the next command may need. No answer is a no.
+/// Shows the code of the pairing that this client asked for with `pair` or `accept`, asks
+/// whether it matches, and waits for the end, and for the connection, which the next command
+/// may need. No answer is a no. Another pairing that goes on in the service, such as one whose
+/// command was interrupted, says nothing about this one, unless it is with the same device.
 async fn finish_pairing(client: &mut Client<wsf_platform::ipc::ClientStream>) -> Result<()> {
+    // Until there is a code to compare: the number of its prompt, which waits among the events
+    // then. A service of 0.6.0 that still runs gives none, and any prompt or failure
+    // counts as this one's.
+    let own: Option<u64> = client.wait().await?.parse().ok();
     let mut pending = None;
     let mut peer = None;
     let mut input: Option<mpsc::Receiver<String>> = None;
@@ -877,16 +886,21 @@ async fn finish_pairing(client: &mut Client<wsf_platform::ipc::ClientStream>) ->
             }
             event = client.next_event() => {
                 let event = event?;
-                if pairing_ended(&event)? {
+                if (peer.is_some() || own.is_none()) && pairing_ended(&event, own.and(peer))? {
                     break;
                 }
-                if let Event::Pairing { prompt } = event {
-                    if let Some(p) = &prompt {
+                match event {
+                    Event::Pairing { prompt: None } => pending = None,
+                    Event::Pairing { prompt: Some(p) } if own.is_none_or(|own| own == p.id) => {
                         peer = Some(p.peer);
-                        println!("{}", prompt_line(p));
+                        println!("{}", prompt_line(&p));
                         input.get_or_insert_with(stdin_lines);
+                        pending = Some(p.id);
                     }
-                    pending = prompt.map(|p| p.id);
+                    Event::Pairing { prompt: Some(_) } => {
+                        anyhow::ensure!(peer.is_none(), "another pairing took the place of this one");
+                    }
+                    _ => {}
                 }
             }
         }
@@ -904,21 +918,23 @@ async fn finish_pairing(client: &mut Client<wsf_platform::ipc::ClientStream>) ->
     Ok(())
 }
 
-/// Whether `event` is the line that says how a pairing ended; an error if it failed.
-fn pairing_ended(event: &Event) -> Result<bool> {
+/// Whether `event` is the line that says how the pairing with `peer`, or any, ended; an error
+/// if it failed.
+fn pairing_ended(event: &Event, peer: Option<DeviceId>) -> Result<bool> {
     let Event::Line(line) = event else {
         return Ok(false);
     };
     let text = line.text.as_str();
-    if line.kind != LineKind::Pairing || !text.starts_with("pairing ") {
+    let ours = match peer {
+        Some(peer) => text.contains(&format!(" with {} ", peer.short())),
+        None => !text.starts_with("pairing window"),
+    };
+    if line.kind != LineKind::Pairing || !text.starts_with("pairing ") || !ours {
         return Ok(false);
     }
-    if text.starts_with("pairing succeeded") {
-        println!("{text}");
-        return Ok(true);
-    }
-    anyhow::ensure!(text.starts_with("pairing window"), "{text}");
-    Ok(false)
+    anyhow::ensure!(text.starts_with("pairing succeeded"), "{text}");
+    println!("{text}");
+    Ok(true)
 }
 
 /// Why this OS offers no system audio where it does not (D50).
@@ -1327,6 +1343,9 @@ mod tests {
             |words: &[&str]| console_line(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
         let sent = line(&["file", "send", "k7f2", r"D:\My Docs\a.pdf"]);
         assert_eq!(commands::words(&sent)[3], r"D:\My Docs\a.pdf");
+        // So does an empty one, which a program may be given.
+        let launch = ["context", "Work", "launch", "app.exe", "", "--flag"];
+        assert_eq!(commands::words(&line(&launch)), launch);
         // A whole line in quotes is read as in the console.
         assert_eq!(line(&["context save My Work"]), "context save My Work");
         assert_eq!(line(&["status"]), "status");

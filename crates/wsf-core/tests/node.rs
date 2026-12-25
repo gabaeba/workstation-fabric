@@ -198,6 +198,31 @@ async fn aborted_attempt_closes_window() {
     c.shutdown().await;
 }
 
+/// A peer may connect while the node still starts: whoever subscribed before
+/// hears of it.
+#[tokio::test]
+async fn events_from_during_the_start_are_not_lost() {
+    let (a_home, a_id) = new_home("alpha");
+    let (b_home, b_id) = new_home("beta");
+    trust(&a_home, b_id);
+    trust(&b_home, a_id);
+    let a = start_at(a_home, localhost(), "alpha").await;
+    let mut cfg = config(b_home, localhost(), "beta");
+    cfg.manual_addrs = vec![a.local_addr()];
+    let mut before = cfg.events.subscribe();
+    let b = Node::start(cfg).await.unwrap();
+    let connected = async {
+        while b.peers()[0].session.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(WAIT, connected).await.unwrap();
+    let mut events = std::iter::from_fn(|| before.try_recv().ok());
+    assert!(events.any(|e| is_connected(a_id)(&e)));
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
 #[tokio::test]
 async fn unpaired_device_is_unauthorized() {
     let a = start("alpha").await;

@@ -353,6 +353,40 @@ async fn each_sound_needs_its_own_permission() {
     pair.stop().await;
 }
 
+/// Asking again for a sound that was refused asks the peer at once, and what it
+/// said before is not taken for its answer.
+#[tokio::test]
+async fn a_refused_sound_is_asked_for_again_at_once() {
+    let (home, listener_id) = new_home("listener");
+    let (source, _) = start_node(new_home("source").0, "source", &[listener_id], &[]).await;
+    trust(&home, source.id());
+    let host = SyntheticAudioHost::default();
+    let played = host.counters.clone();
+    let mut cfg = config(home, localhost(), "listener");
+    // By itself it asks again after this test.
+    cfg.timeouts.display_retry = 10 * WAIT;
+    cfg.timeouts.backoff_max = 10 * WAIT;
+    cfg.manual_addrs = vec![source.local_addr()];
+    cfg.audio_host = Some(Box::new(host));
+    let listener = Node::start(cfg).await.unwrap();
+    ready(&listener, source.id()).await;
+    let state = || listener.audio()[0].state.clone();
+    listener.listen(source.id(), SYSTEM).unwrap();
+    until(&played, "a refusal", || {
+        matches!(state(), DisplayState::Waiting(_))
+    })
+    .await;
+    assert_eq!(state().to_string(), "waiting (refused: not allowed)");
+    source
+        .set_allow(listener_id, Capability::Audio, true)
+        .unwrap();
+    listener.listen(source.id(), SYSTEM).unwrap();
+    assert_eq!(state(), DisplayState::Opening);
+    heard(&played, TENTH).await;
+    listener.shutdown().await;
+    source.shutdown().await;
+}
+
 #[tokio::test]
 async fn withdrawing_a_permission_ends_only_its_stream() {
     let pair = Pair::new(&[Capability::Audio, Capability::Microphone]).await;

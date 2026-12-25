@@ -95,6 +95,15 @@ publish a version without a section in this file.
   the page around it.
 - A viewer whose window was minimized could stop, and damaged video of a peer is refused in
   more cases.
+- A computer that connected while the background service was still starting was missing from
+  its events, its hardware address for **Wake** was not learned, and a dark display stayed dark.
+- Copying the same file or image again showed no notification, not even when it failed.
+- `listen` failed again with the old refusal right after the other computer had allowed it.
+- `accept` ended when an earlier `pair` failed, although its window was still open.
+- `context "input" quiet on` works for a context with the name of a setting, and an empty
+  argument of a program that a context opens is no longer lost.
+- `wsf update --check --json` printed nothing in a build without updates, or without the
+  system's certificates. It now prints the report with the reason.
 
 ## [0.6.0] - 2026-12-23
 

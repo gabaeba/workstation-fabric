@@ -470,6 +470,13 @@ fn one_command_says_how_it_ended() {
     // Each shows the code and asks. The window has to be open before the other asks.
     let accepting = b.console_with(&["accept", "30"], "y\n");
     let deadline = Instant::now() + WAIT;
+    while !b.says(&["diagnostics"]).contains("pairing window open") {
+        assert!(Instant::now() < deadline, "no window");
+    }
+    // Another pairing of the same service that fails is not the end of that one.
+    let a_addr = word(&a.says(&["status"]), "listening ");
+    let refused = b.fails(&["pair", &a_addr]);
+    assert!(refused.contains("pairing failed: "), "{refused}");
     let paired = loop {
         let asked = a.console_with(&["pair", &b_addr], "y\n");
         let asked = asked.wait_with_output().unwrap();
@@ -682,5 +689,23 @@ fn an_unreadable_key_stops_the_service_with_code_3_until_a_reset() {
     let (code, out, _) = wsf(&home, &["id"]);
     assert_eq!(code, Some(0));
     assert_ne!(out.lines().next().unwrap(), id, "a new identity");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A script that reads the report gets one, with the reason in it.
+#[cfg(not(feature = "updates"))]
+#[test]
+fn a_build_without_updates_says_so_as_text_and_as_json() {
+    let home = temp_home("no-updates");
+    let why = "updates are left out of this build";
+    for words in [&["update"][..], &["update", "--check"]] {
+        let (code, _, err) = wsf(&home, words);
+        assert!(code == Some(1) && err.contains(why), "{code:?} {err}");
+    }
+    let (code, out, err) = wsf(&home, &["update", "--check", "--json"]);
+    assert!(code == Some(1) && err.contains(why), "{code:?} {err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["latest"]["status"], "failed");
+    assert_eq!(report["latest"]["why"], why);
     let _ = std::fs::remove_dir_all(home);
 }

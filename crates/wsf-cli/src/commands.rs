@@ -26,7 +26,7 @@ use wsf_core::protocol::ScreenInfo;
 use wsf_core::video::{DisplayMode, DisplayTarget, StreamConfig};
 use wsf_core::{
     AudioRole, Capability, ControlRole, DeviceId, DiscoveredPeer, DisplayRole, DisplayState,
-    DisplayStatus, Node, NodeEvent, PairedPeer, format_mac, parse_mac,
+    DisplayStatus, Node, NodeEvent, PairedPeer, PendingPairing, format_mac, parse_mac,
 };
 
 use wsf_core::trust::{BAR_SIZES, USUAL_BAR};
@@ -1012,11 +1012,12 @@ const ACTION_WORDS: [&str; 5] = ["launch", "place", "input", "quiet", "remove"];
 
 /// `<ctx> <word> <rest...>`: the context is what comes before the first word
 /// that names something to set in it, so that a program's arguments after
-/// `launch` may hold any word, `clipboard` and `forget` included.
+/// `launch` may hold any word, `clipboard` and `forget` included. The first word
+/// is always the context's: it may have such a name itself.
 fn split_context_words<'a>(args: &'a [&'a str]) -> Option<(&'a [&'a str], &'a str, &'a [&'a str])> {
     let named =
         |w: &&str| ACTION_WORDS.contains(w) || matches!(*w, "clipboard" | "forget" | "keep");
-    let at = args.iter().position(named).filter(|at| *at > 0)?;
+    let at = args.iter().skip(1).position(named)? + 1;
     Some((&args[..at], args[at], &args[at + 1..]))
 }
 
@@ -1210,7 +1211,7 @@ fn view(svc: &Service, prefix: &str, number: &str, what: &[&str]) -> Result<Endi
     let svc = svc.clone();
     Ok(opening(what, format!("unview {number}"), move || {
         shown(&svc.node, peer, |d| {
-            d.screen == Some(monitor) && d.target == target
+            d.screen.is_some_and(|s| s.same_place(&monitor)) && d.target == target
         })
     }))
 }
@@ -1555,6 +1556,21 @@ fn opening(
     })
 }
 
+/// Asks the user to compare the codes of a pairing that got that far, or says why it did not.
+/// Ends with the number of the prompt.
+fn begun(
+    svc: &Service,
+    asked: Result<PendingPairing, String>,
+    initiated: bool,
+) -> Result<String, String> {
+    let pending = asked.map_err(|why| {
+        let text = format!("pairing failed: {why}");
+        svc.line(LineKind::Pairing, text.clone());
+        text
+    })?;
+    Ok(svc.prompt(pending, initiated).to_string())
+}
+
 /// The end of a task of its own.
 fn joined(task: JoinHandle<Result<String, String>>) -> Option<Ending> {
     Some(Box::pin(async move {
@@ -1605,32 +1621,28 @@ pub async fn command(svc: &Service, line: &str) -> Result<Ran> {
             let (addr, expected) = pair_addr(node, target).await?;
             say!(out, "pairing with {addr}");
             let svc = svc.clone();
-            tokio::spawn(async move {
-                match svc.node.pair_with(addr).await {
+            end = joined(tokio::spawn(async move {
+                let asked = svc.node.pair_with(addr).await;
+                let asked = match asked.map_err(|e| e.to_string()) {
                     // Dropping the pending pairing rejects it.
-                    Ok(p) if expected.is_some_and(|id| id != p.peer_id()) => svc.line(
-                        LineKind::Pairing,
-                        format!(
-                            "pairing failed: {addr} is {}, not the requested device",
-                            p.peer_id().short()
-                        ),
-                    ),
-                    Ok(p) => svc.prompt(p, true),
-                    Err(e) => svc.line(LineKind::Pairing, format!("pairing failed: {e}")),
-                }
-            });
+                    Ok(p) if expected.is_some_and(|id| id != p.peer_id()) => Err(format!(
+                        "{addr} is {}, not the requested device",
+                        p.peer_id().short()
+                    )),
+                    asked => asked,
+                };
+                begun(&svc, asked, true)
+            }));
         }
         ("accept", [] | [_]) => {
             let secs = args.first().map_or(Ok(120), |s| s.parse::<u64>());
             let secs = secs.map_err(|_| anyhow::anyhow!("usage: accept [secs]"))?;
             svc.window_requested(secs);
             let svc = svc.clone();
-            tokio::spawn(async move {
-                match svc.node.accept_pairing(Duration::from_secs(secs)).await {
-                    Ok(p) => svc.prompt(p, false),
-                    Err(e) => svc.line(LineKind::Pairing, format!("pairing failed: {e}")),
-                }
-            });
+            end = joined(tokio::spawn(async move {
+                let asked = svc.node.accept_pairing(Duration::from_secs(secs)).await;
+                begun(&svc, asked.map_err(|e| e.to_string()), false)
+            }));
         }
         ("unpair", [prefix]) => {
             let id = node.resolve(prefix)?;
@@ -1953,6 +1965,11 @@ mod tests {
         let keep = ["My", "Work", "keep", "ab", "audio"];
         let split = split_context_words(&keep);
         assert_eq!(split, Some((&keep[..2], "keep", &keep[3..])));
+        // A context named like a setting.
+        let named = ["input", "quiet", "on"];
+        let split = split_context_words(&named);
+        assert_eq!(split, Some((&named[..1], "quiet", &named[2..])));
+        assert_eq!(split_context_words(&["quiet", "on"]), None);
         assert_eq!(split_context_words(&["forget", "ab"]), None);
         assert_eq!(split_context_words(&["Work", "rename"]), None);
     }

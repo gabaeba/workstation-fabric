@@ -138,6 +138,8 @@ fn notice(clip: &ClipInfo, counts: bool, peer: impl Fn(usize) -> String) -> Opti
 
 /// What the user was told about a copy.
 struct Told {
+    /// When it was made: its entry keeps the number when the same is copied again.
+    at_ms: u64,
     since: Instant,
     /// The last notification and its number.
     last: Option<(u32, Notice)>,
@@ -145,21 +147,36 @@ struct Told {
     finished: bool,
 }
 
+/// Forgets what was said about clips that are gone, and about the last one made here if it was
+/// `copied` now and is an entry from before: it goes on its way again, and may take a while or
+/// fail again. An older one that only moved up, for this device alone, goes nowhere.
+fn forget(told: &mut HashMap<u32, Told>, clips: &[ClipInfo], copied: bool) {
+    let made_now = clips.iter().find(|c| c.from.is_none()).filter(|_| copied);
+    let again = made_now.map(|c| (c.id, c.at_ms));
+    told.retain(|id, told| {
+        clips.iter().any(|c| c.id == *id)
+            && again.is_none_or(|(new, at_ms)| *id != new || told.at_ms == at_ms)
+    });
+}
+
 pub async fn show(node: Arc<Node>, mut events: broadcast::Receiver<NodeEvent>, home: PathBuf) {
     let mut told: HashMap<u32, Told> = HashMap::new();
     loop {
-        match events.recv().await {
-            Ok(NodeEvent::Clip { .. } | NodeEvent::TransferProgress) => {}
+        let copied = match events.recv().await {
+            // Without a peer: a copy was made here. With one: it got somewhere.
+            Ok(NodeEvent::Clip { peer, .. }) => peer.is_none(),
+            Ok(NodeEvent::TransferProgress) => false,
             Err(broadcast::error::RecvError::Closed) => return,
             _ => continue,
-        }
+        };
         let clips = node.clips();
-        told.retain(|id, _| clips.iter().any(|c| c.id == *id));
+        forget(&mut told, &clips, copied);
         for clip in &clips {
             let told = told.entry(clip.id).or_insert_with(|| {
                 // The one picked in the app, which may have changed since the last copy.
                 wsf_text::set(Language::picked(&home));
                 Told {
+                    at_ms: clip.at_ms,
                     since: Instant::now(),
                     last: None,
                     finished: false,
@@ -306,6 +323,37 @@ mod tests {
         let both = [(ClipState::Pasted, 0), (ClipState::Pasted, 0)];
         let (title, ..) = said(&clip(ClipKind::Image, false, &both), Language::English).unwrap();
         assert_eq!(title, "Ready to paste on store, living room");
+    }
+
+    /// The same content copied again keeps its entry, but is a copy of its own.
+    #[test]
+    fn a_clip_copied_again_is_told_again() {
+        let told = |at_ms| Told {
+            at_ms,
+            since: Instant::now(),
+            last: None,
+            finished: true,
+        };
+        let failed = ClipState::Failed(ClipProblem::FilesNotAllowed);
+        let mut mine = clip(ClipKind::Files, false, &[(failed, 0)]);
+        let mut theirs = clip(ClipKind::Files, true, &[(ClipState::Pasted, 0)]);
+        theirs.id = 2;
+        let mut all = HashMap::from([(1, told(0)), (2, told(0)), (3, told(0))]);
+        let mut left = |clips: &[&ClipInfo], copied| {
+            let clips: Vec<ClipInfo> = clips.iter().map(|c| (*c).clone()).collect();
+            forget(&mut all, &clips, copied);
+            let mut ids: Vec<u32> = all.keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        };
+        // Another copy ended, or progressed. Clip 3 is gone.
+        assert_eq!(left(&[&mine, &theirs], false), [1, 2]);
+        // It moved up without going anywhere.
+        mine.at_ms = 5;
+        assert_eq!(left(&[&mine, &theirs], false), [1, 2]);
+        // It was copied again.
+        theirs.at_ms = 9;
+        assert_eq!(left(&[&theirs, &mine], true), [2]);
     }
 
     #[test]

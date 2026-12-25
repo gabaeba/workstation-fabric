@@ -53,7 +53,7 @@ fn confirmed(
 /// unless `check`. Fails when the check failed or an install was refused or failed; nothing to
 /// install is not a failure.
 pub async fn run(home: &Path, check: bool, yes: bool, json: bool) -> Result<()> {
-    let https = Https::new().map_err(anyhow::Error::msg)?;
+    let https = Https::new();
     let exe = wsf_update::running_exe().context("cannot find the running wsf")?;
     let (https, report) = tokio::task::spawn_blocking(move || {
         let report = wsf_update::report(&https, &exe, wsf_update::PUBLIC_KEY);
@@ -65,9 +65,11 @@ pub async fn run(home: &Path, check: bool, yes: bool, json: bool) -> Result<()> 
     }
     let installed = match (&report.latest, report.installable().filter(|_| !check)) {
         (Latest::Failed { why }, _) => Err(anyhow!("could not read the latest release: {why}")),
-        (_, Some((feed, kind))) => install(home, https, feed.clone(), kind, yes, json)
-            .await
-            .map(Some),
+        (_, Some((feed, kind))) => {
+            let https = https.map_err(anyhow::Error::msg)?;
+            let done = install(home, https, feed.clone(), kind, yes, json).await;
+            done.map(Some)
+        }
         _ => Ok(None),
     };
     if json {

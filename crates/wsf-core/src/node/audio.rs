@@ -473,7 +473,18 @@ impl Inner {
                 self.release(old.to);
                 listen
             }
-            Some(_) if live => return Ok(()),
+            Some(_) if live => {
+                // One that plays goes on. One that waits asks again now: what was
+                // in its way may be gone.
+                for l in st.listens.values_mut() {
+                    let waits = matches!(l.state, DisplayState::Waiting(_));
+                    if same(&l.listen) && l.cancel.is_some() && waits {
+                        l.state = DisplayState::Opening;
+                        l.wake.notify_one();
+                    }
+                }
+                return Ok(());
+            }
             Some(old) => old,
             None if st.layout.listens().len() >= MAX_LISTENS => {
                 return Err(Error::Config("too many sounds of peers".into()));

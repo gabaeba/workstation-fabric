@@ -130,6 +130,13 @@ pub trait Transport {
     fn get(&self, url: &str, cap: Cap) -> Result<Response, String>;
 }
 
+/// One that could not be made answers nothing, and why it could not is what a report says.
+impl<T: Transport> Transport for Result<T, String> {
+    fn get(&self, url: &str, cap: Cap) -> Result<Response, String> {
+        self.as_ref().map_err(String::clone)?.get(url, cap)
+    }
+}
+
 /// `x.y.z` with plain numbers: digits only, no leading zeros. The only versions the release
 /// tool publishes.
 pub fn plain_version(text: &str) -> Option<[u64; 3]> {
