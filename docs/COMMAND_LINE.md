@@ -631,8 +631,9 @@ Save and switch setups.
 - `context update <context>`: Saves the setup of now into it.
 - `context rename <context> <name>`: Gives it another name.
 - `context delete <context>`: Deletes it on all its devices.
-- `context show <context>`: Shows what switching to it does here.
+- `context show <context>`: Shows what it sets and runs here, and what switching to it now would change.
 - `context <context> clipboard <device> on|off`: `off`: no shared clipboard with the device while the context is active.
+- `context <context> keep <device> [audio|microphone] [<to> <saved> <now>]`: Saves the volume you hear now into the active context, and nothing else. With `speakers` or `virtual-mic` and both volumes, only if they still are those.
 - `context <context> forget <device>`: Leaves the device out of it.
 - `context <context> launch "<program>" [arguments]`: Switching to it here also opens the program, unless it runs.
 - `context <context> place "<program>" on <n> [full|left|right]`: Switching to it here also moves the program's windows to screen n, or to a half of it.

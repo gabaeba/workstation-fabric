@@ -6,8 +6,29 @@ publish a version without a section in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Contexts** shows what a switch does before you switch: choose a context, and the page
+  draws the monitors as it leaves them and lists what changes on this computer, from what
+  to what, and which programs run then. Nothing changes until you press the button.
+- After you changed the volume by hand, **Keep 35% in Work** saves only that in the active
+  context. Before, updating the context saved the whole setup, on every computer in it.
+- `context <context> keep <device>` does the same on the command line, and
+  `context show` also lists what a switch would change now.
+
+### Changed
+
+- **Contexts** has one page for the chosen context instead of a card for each. Update,
+  Rename and Delete are under **More**, which says what an update saves and which
+  computers it asks. All settings and actions are under **Saved settings and actions**.
+- The result of the last switch says on which computers it was not applied, and how to
+  prepare one that has no part of the context. A display or sound that the active context
+  asks for and that does not run has a line of its own with the reason.
+
 ### Fixed
 
+- The sentence under the drawing of the monitors no longer says that the pointer stays
+  here when a monitor shows another computer, whose picture it can enter.
 - On a Mac, **Camera** said that it needs OBS Studio until Workstation Fabric was
   restarted, if the camera extension of OBS was allowed while it ran. It now sees the
   camera within seconds. Where macOS still hides it, as it may after an update of OBS,

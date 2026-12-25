@@ -583,16 +583,35 @@ pub static TOPICS: [Topic; 12] = [
             },
             Step {
                 at: msg!("Any computer"),
-                text: msg!("Click “Switch” to go back to that setup."),
+                text: msg!(
+                    "Choose a setup to see what it would change here. Click “Switch to Work” to go \
+                       back to it."
+                ),
                 picture: |ui| {
-                    let switch = here(ui, button(ui, Kind::Primary, None, tr!("Switch")));
-                    let with = tr!("With {names}", names = MAC);
-                    sheet(ui).child(row(ui, Icon::Layers, false, tr!("Work"), with, switch))
+                    let label = tr!("Switch to {name}", name = tr!("Work"));
+                    let switch = here(ui, button(ui, Kind::Primary, None, label));
+                    let detail = tr!("Preview only · no context is active");
+                    sheet(ui).child(row(ui, Icon::Layers, false, tr!("Work"), detail, switch))
                 },
                 page: Some(Page::Contexts),
             },
         ],
-        stuck: &[],
+        stuck: &[
+            (
+                msg!("Another computer did not switch"),
+                msg!(
+                    "Contexts says why after each switch. If that computer has no part of the setup, \
+                     set it up, then open More here and use “Update from current setup”."
+                ),
+            ),
+            (
+                msg!("Going back to a setup changes the volume"),
+                msg!(
+                    "Set the volume you want while the setup is active. Under Contexts, click “Keep \
+                     35% in Work”."
+                ),
+            ),
+        ],
     },
     Topic {
         icon: Icon::Keyboard,
@@ -1178,6 +1197,9 @@ mod tests {
             let mut made: Vec<String> = heard.into_iter().flatten().map(|r| r.title).collect();
             made.push(model::destination_title(Destination::Speakers).into());
             made.push(dialogs::accept_label());
+            let context = tr!("Work");
+            made.push(tr!("Switch to {name}", name = context));
+            made.push(tr!("Keep {n}% in {context}", n = 35, context));
             made.extend(TOPICS.iter().map(|t| i18n::text(t.title).to_string()));
             made
         };

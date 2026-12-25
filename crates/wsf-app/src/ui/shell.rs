@@ -28,7 +28,6 @@ pub struct Choice {
     pub label: SharedString,
     /// Whether it is the current one, for a menu that picks one of several.
     pub on: Option<bool>,
-    pub danger: bool,
     pub act: Act,
 }
 
@@ -40,7 +39,6 @@ impl Choice {
         Choice {
             label: label.into(),
             on: None,
-            danger: false,
             act: Rc::new(act),
         }
     }
@@ -48,13 +46,6 @@ impl Choice {
     pub fn picked(self, on: bool) -> Choice {
         Choice {
             on: Some(on),
-            ..self
-        }
-    }
-
-    pub fn danger(self) -> Choice {
-        Choice {
-            danger: true,
             ..self
         }
     }
@@ -848,7 +839,6 @@ impl MainWindow {
             let count = choices.len();
             let entries = choices.into_iter().enumerate().map(|(i, c)| {
                 let at = menu.at == i;
-                let ink = if c.danger { t.bad } else { t.fg };
                 let act = c.act;
                 div()
                     .id(eid(format!("{id}-{i}")))
@@ -867,7 +857,6 @@ impl MainWindow {
                     .px(px(10.))
                     .rounded(ui.radius())
                     .cursor_pointer()
-                    .text_color(ink)
                     .hover(|s| s.bg(t.hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_menu(window, cx);

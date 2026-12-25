@@ -13,10 +13,10 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::AudioSource;
+use crate::audio::{AudioSource, Destination};
 use crate::desktop::Area;
 use crate::keymap::KeyMap;
-use crate::kvm::{AudioListen, Placement, Setup, ViewAssignment};
+use crate::kvm::{AudioListen, Placement, Setup, Side, ViewAssignment};
 use crate::protocol::{ScreenInfo, clean};
 use crate::video::DisplayTarget;
 use crate::{DeviceId, Error, Result, read_json, write_json};
@@ -129,6 +129,32 @@ impl Context {
 
     pub fn names(&self, device: DeviceId) -> bool {
         self.devices.contains(&device)
+    }
+
+    /// What switching to it changes on this device, where `now` is the setup
+    /// and `active` the context whose policies hold.
+    pub fn plan(&self, now: &Setup, active: Option<&Context>) -> ContextPlan {
+        let mut differences = differences(now, &self.setup);
+        let (paused, quiet) = match active {
+            Some(c) => (c.clipboard_off.as_slice(), c.quiet),
+            None => Default::default(),
+        };
+        let pause = |peer: &DeviceId, paused| Difference::Clipboard {
+            peer: *peer,
+            paused,
+        };
+        let ends = paused.iter().filter(|p| !self.clipboard_off.contains(p));
+        differences.extend(ends.map(|p| pause(p, false)));
+        let starts = self.clipboard_off.iter().filter(|p| !paused.contains(p));
+        differences.extend(starts.map(|p| pause(p, true)));
+        if self.quiet != quiet {
+            differences.push(Difference::Quiet { on: self.quiet });
+        }
+        ContextPlan {
+            placements: self.setup.peers.clone(),
+            views: self.setup.views.clone(),
+            differences,
+        }
     }
 }
 
@@ -440,6 +466,96 @@ impl From<&Action> for ItemKind {
             Action::MonitorInput { .. } => ItemKind::MonitorInput,
         }
     }
+}
+
+/// What a local monitor shows of a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub peer: DeviceId,
+    pub target: DisplayTarget,
+}
+
+/// How a sound of a peer plays here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Playing {
+    pub to: Destination,
+    /// 0 to 100.
+    pub volume: u8,
+    pub muted: bool,
+}
+
+/// One thing that switching to a context changes on this device: what is now
+/// and what the context sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Difference {
+    Place {
+        peer: DeviceId,
+        from: Option<Side>,
+        to: Option<Side>,
+    },
+    /// Whether the peer has a key map; both true: another one.
+    KeyMap {
+        peer: DeviceId,
+        from: bool,
+        to: bool,
+    },
+    View {
+        monitor: ScreenInfo,
+        from: Option<Shown>,
+        to: Option<Shown>,
+    },
+    Sound {
+        peer: DeviceId,
+        source: AudioSource,
+        from: Option<Playing>,
+        to: Option<Playing>,
+    },
+    /// The clipboard is no longer shared with the peer, or as allowed again.
+    Clipboard { peer: DeviceId, paused: bool },
+    /// Notifications are held while a peer controls this device, or not.
+    Quiet { on: bool },
+}
+
+impl Difference {
+    fn same_subject(&self, other: &Difference) -> bool {
+        use Difference::*;
+        match (self, other) {
+            (Place { peer: a, .. }, Place { peer: b, .. }) => a == b,
+            (KeyMap { peer: a, .. }, KeyMap { peer: b, .. }) => a == b,
+            (View { monitor: a, .. }, View { monitor: b, .. }) => a.same_place(b),
+            (
+                Sound { peer, source, .. },
+                Sound {
+                    peer: other,
+                    source: theirs,
+                    ..
+                },
+            ) => (peer, source) == (other, theirs),
+            _ => false,
+        }
+    }
+}
+
+/// What a context sets on this device, for a client to show before a switch.
+/// Never what its key maps hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPlan {
+    pub placements: Vec<Placement>,
+    pub views: Vec<ViewAssignment>,
+    /// What a switch changes, in its order, then the policies.
+    pub differences: Vec<Difference>,
+}
+
+/// A volume to keep in the active context, with what was seen when it was
+/// chosen: where the sound plays, the volume the context saved and the one now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepVolume {
+    pub peer: DeviceId,
+    pub source: AudioSource,
+    pub to: Destination,
+    pub saved: u8,
+    pub now: u8,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -798,6 +914,86 @@ pub fn changes(current: &Setup, target: &Setup) -> Vec<Change> {
     out
 }
 
+/// The steps of [`changes`] by what they are about, one for each placement, key
+/// map, monitor and sound, so that they never say something else than a switch
+/// does.
+fn differences(current: &Setup, target: &Setup) -> Vec<Difference> {
+    let side = |id| current.peers.iter().find(|p| p.id == id).map(|p| p.side);
+    let mapped = |id| current.keys.iter().any(|k| k.peer == id);
+    let shown = |monitor: &ScreenInfo| {
+        let view = (current.views.iter()).find(|v| v.monitor.same_place(monitor))?;
+        Some(Shown {
+            peer: view.peer,
+            target: view.target,
+        })
+    };
+    let sound = |peer, source| {
+        let playing = |setup: &Setup| {
+            let mut listens = setup.listens.iter();
+            let l = listens.find(|l| (l.peer, l.source) == (peer, source))?;
+            Some(Playing {
+                to: l.to,
+                volume: l.volume,
+                muted: l.muted,
+            })
+        };
+        Difference::Sound {
+            peer,
+            source,
+            from: playing(current),
+            to: playing(target),
+        }
+    };
+    let mut out: Vec<Difference> = Vec::new();
+    for change in changes(current, target) {
+        let difference = match change {
+            Change::Unplace(peer) => Difference::Place {
+                peer,
+                from: side(peer),
+                to: None,
+            },
+            Change::Place(p) => Difference::Place {
+                peer: p.id,
+                from: side(p.id),
+                to: Some(p.side),
+            },
+            Change::NoKeyMap(peer) => Difference::KeyMap {
+                peer,
+                from: true,
+                to: false,
+            },
+            Change::KeyMap(peer, _) => Difference::KeyMap {
+                peer,
+                from: mapped(peer),
+                to: true,
+            },
+            Change::Unview(monitor) => Difference::View {
+                monitor,
+                from: shown(&monitor),
+                to: None,
+            },
+            Change::View(v) => Difference::View {
+                monitor: v.monitor,
+                from: shown(&v.monitor),
+                to: Some(Shown {
+                    peer: v.peer,
+                    target: v.target,
+                }),
+            },
+            Change::Unlisten(peer, source)
+            | Change::Volume(peer, source, _)
+            | Change::Mute(peer, source, _) => sound(peer, source),
+            Change::Listen(l) => sound(l.peer, l.source),
+        };
+        match out.iter_mut().find(|d| d.same_subject(&difference)) {
+            // The last step about it is what stays.
+            Some(earlier) => *earlier = difference,
+            None => out.push(difference),
+        }
+    }
+    out
+}
+
 /// "Done" counts of a part: items that applied and items that failed, with
 /// those that a note of [`sanitize_items`] stands for.
 pub fn counts(items: &[ItemReport]) -> (usize, usize) {
@@ -1103,6 +1299,88 @@ mod tests {
         );
         assert!(texts[3].ends_with("'s sound at volume 50"), "{}", texts[3]);
         assert!(texts[5].ends_with("'s sound unmuted"), "{}", texts[5]);
+    }
+
+    /// Several steps about one thing are one line for the reader, with what is
+    /// now and what comes; another map is told from a new one.
+    #[test]
+    fn differences_are_one_per_subject_with_both_values() {
+        use AudioSource::System;
+        use Destination::{Speakers, VirtualMicrophone};
+        let keys = |peer, preset| PeerKeys {
+            peer,
+            map: KeyMap::presets(&[preset]).unwrap(),
+        };
+        let current = Setup {
+            peers: vec![Placement {
+                id: A,
+                side: Side::Left,
+            }],
+            views: vec![view(0, A, 0), view(1, A, 2560)],
+            keys: vec![keys(A, "ctrl-is-command")],
+            listens: vec![AudioListen {
+                volume: 35,
+                ..listen(A, System, Speakers)
+            }],
+        };
+        let mut target = Setup {
+            peers: vec![Placement {
+                id: A,
+                side: Side::Above,
+            }],
+            views: vec![view(0, B, 0)],
+            keys: vec![keys(A, "media-keys"), keys(B, "media-keys")],
+            listens: vec![AudioListen {
+                volume: 60,
+                muted: true,
+                ..listen(A, System, VirtualMicrophone)
+            }],
+        };
+        // The same monitor at another scale.
+        target.views[0].monitor = monitor(0, 1500);
+        let shown = |peer| {
+            Some(Shown {
+                peer,
+                target: virtual_display(),
+            })
+        };
+        let playing = |to, volume, muted| Some(Playing { to, volume, muted });
+        assert_eq!(
+            differences(&current, &target),
+            [
+                Difference::Place {
+                    peer: A,
+                    from: Some(Side::Left),
+                    to: Some(Side::Above),
+                },
+                Difference::KeyMap {
+                    peer: A,
+                    from: true,
+                    to: true,
+                },
+                Difference::KeyMap {
+                    peer: B,
+                    from: false,
+                    to: true,
+                },
+                Difference::View {
+                    monitor: monitor(2560, 1000),
+                    from: shown(A),
+                    to: None,
+                },
+                Difference::View {
+                    monitor: monitor(0, 1500),
+                    from: shown(A),
+                    to: shown(B),
+                },
+                Difference::Sound {
+                    peer: A,
+                    source: System,
+                    from: playing(Speakers, 35, false),
+                    to: playing(VirtualMicrophone, 60, true),
+                },
+            ]
+        );
     }
 
     #[test]

@@ -13,7 +13,8 @@ use tokio::task::JoinHandle;
 use wsf_core::audio::{AudioConfig, AudioSource, Destination};
 use wsf_core::clip::{ClipInfo, ClipKind, ClipState};
 use wsf_core::context::{
-    Action, ContextAction, ContextId, ContextReport, DeviceOutcome, ItemReport, counts,
+    Action, Change, ContextAction, ContextId, ContextReport, DeviceOutcome, Difference, ItemReport,
+    KeepVolume, Playing, Shown, counts,
 };
 use wsf_core::control::{Ending, LineKind, PairingPrompt, Ran, ServiceSettings};
 use wsf_core::ddc;
@@ -733,6 +734,87 @@ fn print_context(out: &mut String, node: &Node, id: ContextId) {
         ),
         false => say!(out, "notifications: as usual"),
     }
+    match c.plan.differences.is_empty() {
+        true => say!(out, "switching to it now would change nothing set here"),
+        false => say!(out, "switching to it now would change here:"),
+    }
+    let (screens, _) = node.screens();
+    for difference in &c.plan.differences {
+        say!(out, "  {}", describe_difference(node, &screens, difference));
+    }
+}
+
+/// `MacBook's sound: volume 35 on the speakers -> volume 60 on the speakers`.
+fn describe_difference(node: &Node, screens: &[ScreenInfo], difference: &Difference) -> String {
+    let name = |id: &DeviceId| peer_name(node, *id);
+    let side = |s: &Option<Side>| s.map_or("nowhere".into(), |s| s.to_string());
+    let shown = |s: &Option<Shown>| {
+        s.map_or("nothing".into(), |s| {
+            let (width, height, what) = match s.target {
+                DisplayTarget::Virtual(m) => (m.width, m.height, "a new display"),
+                DisplayTarget::Screen(s) => (s.width, s.height, "a screen"),
+                DisplayTarget::Camera => return format!("the camera of {}", name(&s.peer)),
+            };
+            format!("{what} of {}, {width}x{height}", name(&s.peer))
+        })
+    };
+    let playing = |p: &Option<Playing>| {
+        p.map_or("not played".into(), |p| {
+            let muted = if p.muted { ", muted" } else { "" };
+            format!("volume {} on {}{muted}", p.volume, p.to)
+        })
+    };
+    let (what, from, to) = match difference {
+        Difference::Place { peer, from, to } => {
+            (format!("place of {}", name(peer)), side(from), side(to))
+        }
+        Difference::KeyMap { peer, from, to } => (
+            format!("key map for {}", name(peer)),
+            if *from { "set" } else { "none" }.into(),
+            match (from, to) {
+                (true, true) => "another one".into(),
+                (_, true) => "set".into(),
+                _ => "none".into(),
+            },
+        ),
+        Difference::View { monitor, from, to } => {
+            let n = screens.iter().position(|s| s.same_place(monitor));
+            let monitor = match n {
+                Some(n) => format!("screen {}", n + 1),
+                None => format!("screen {} (not connected now)", describe_screen(monitor)),
+            };
+            (monitor, shown(from), shown(to))
+        }
+        Difference::Sound {
+            peer,
+            source,
+            from,
+            to,
+        } => (
+            format!("{}'s {source}", name(peer)),
+            playing(from),
+            playing(to),
+        ),
+        Difference::Clipboard { peer, paused } => {
+            let state = |paused| if paused { "paused" } else { "as allowed" };
+            (
+                format!("clipboard with {}", name(peer)),
+                state(!paused).into(),
+                state(*paused).into(),
+            )
+        }
+        Difference::Quiet { on } => {
+            let state = |on| {
+                if on {
+                    "held during control"
+                } else {
+                    "as usual"
+                }
+            };
+            ("notifications".into(), state(!on).into(), state(*on).into())
+        }
+    };
+    format!("{what}: {from} -> {to}")
 }
 
 /// Runs an operation on a context on a task of its own. Its report arrives
@@ -766,10 +848,10 @@ fn context_name(node: &Node, id: ContextId) -> String {
     found.map_or_else(|| id.short(), |c| c.context.name)
 }
 
-const CONTEXT_USAGE: &str = "usage: context save <name> | update <ctx> | switch <ctx> | rename <ctx> <name> | delete <ctx> | show <ctx> | <ctx> clipboard <device> on|off | <ctx> forget <device> | <ctx> launch <program> [args...] | <ctx> place <program> on <n> [full|left|right] | <ctx> input <monitor> <input> | <ctx> quiet on|off | <ctx> remove <n>";
+const CONTEXT_USAGE: &str = "usage: context save <name> | update <ctx> | switch <ctx> | rename <ctx> <name> | delete <ctx> | show <ctx> | <ctx> clipboard <device> on|off | <ctx> forget <device> | <ctx> keep <device> [audio|microphone] [<to> <saved> <now>] | <ctx> launch <program> [args...] | <ctx> place <program> on <n> [full|left|right] | <ctx> input <monitor> <input> | <ctx> quiet on|off | <ctx> remove <n>";
 
 /// `context ...`
-fn context(out: &mut String, svc: &Service, args: &[&str]) -> Result<Option<Ending>> {
+async fn context(out: &mut String, svc: &Service, args: &[&str]) -> Result<Option<Ending>> {
     let node = &svc.node;
     let resolve = |words: &[&str]| node.resolve_context(&words.join(" "));
     match args {
@@ -831,6 +913,7 @@ fn context(out: &mut String, svc: &Service, args: &[&str]) -> Result<Option<Endi
                 ("forget", [prefix]) => {
                     node.forget_context_device(id, node.resolve(prefix)?)?;
                 }
+                ("keep", rest) => keep_volume(out, node, id, rest).await?,
                 (word, rest) if ACTION_WORDS.contains(&word) => {
                     context_action(out, svc, id, word, rest)?;
                 }
@@ -841,13 +924,60 @@ fn context(out: &mut String, svc: &Service, args: &[&str]) -> Result<Option<Endi
     Ok(None)
 }
 
+/// `context <ctx> keep <device> [audio|microphone] [<to> <saved> <now>]`: the
+/// app says what it showed; without that, the volumes are the ones of now.
+async fn keep_volume(out: &mut String, node: &Node, id: ContextId, args: &[&str]) -> Result<()> {
+    let (peer, source, seen) = sound(node, args)?;
+    let volume = |text: &str| text.parse::<u8>().ok().filter(|v| *v <= 100);
+    let (to, saved, now) = match seen {
+        [] => {
+            let contexts = node.contexts().contexts.into_iter();
+            let plan = contexts.filter(|c| c.context.id == id).map(|c| c.plan);
+            let found = plan.flat_map(|p| p.differences).find_map(|d| match d {
+                Difference::Sound {
+                    peer: p,
+                    source: s,
+                    from: Some(now),
+                    to: Some(saved),
+                } if (p, s, now.to) == (peer, source, saved.to) => {
+                    (now.volume != saved.volume).then_some((now.to, saved.volume, now.volume))
+                }
+                _ => None,
+            });
+            found.with_context(|| {
+                let (name, context) = (peer_name(node, peer), context_name(node, id));
+                format!("{name}'s {source} has no other volume here than in context {context}")
+            })?
+        }
+        [to, saved, now] => {
+            let volumes = volume(saved).zip(volume(now));
+            let (saved, now) = volumes.context(CONTEXT_USAGE)?;
+            (to.parse::<Destination>()?, saved, now)
+        }
+        _ => bail!(CONTEXT_USAGE),
+    };
+    let keep = KeepVolume {
+        peer,
+        source,
+        to,
+        saved,
+        now,
+    };
+    node.keep_volume(id, keep).await?;
+    let kept = Change::Volume(peer, source, now).describe(&|id| peer_name(node, id), &[]);
+    let name = context_name(node, id);
+    say!(out, "context {name} now keeps {kept}; nothing else changed");
+    Ok(())
+}
+
 const ACTION_WORDS: [&str; 5] = ["launch", "place", "input", "quiet", "remove"];
 
 /// `<ctx> <word> <rest...>`: the context is what comes before the first word
 /// that names something to set in it, so that a program's arguments after
 /// `launch` may hold any word, `clipboard` and `forget` included.
 fn split_context_words<'a>(args: &'a [&'a str]) -> Option<(&'a [&'a str], &'a str, &'a [&'a str])> {
-    let named = |w: &&str| ACTION_WORDS.contains(w) || matches!(*w, "clipboard" | "forget");
+    let named =
+        |w: &&str| ACTION_WORDS.contains(w) || matches!(*w, "clipboard" | "forget" | "keep");
     let at = args.iter().position(named).filter(|at| *at > 0)?;
     Some((&args[..at], args[at], &args[at + 1..]))
 }
@@ -1641,7 +1771,7 @@ pub async fn command(svc: &Service, line: &str) -> Result<Ran> {
         }
         ("settings", args) => settings(&mut out, svc, args)?,
         ("contexts", []) => print_contexts(&mut out, node),
-        ("context", args) => end = context(&mut out, svc, args)?,
+        ("context", args) => end = context(&mut out, svc, args).await?,
         ("monitors", []) => print_monitors(&mut out, &node.find_monitors().await?),
         ("files", []) => print_files(&mut out, node),
         ("file", args) => end = file(&mut out, svc, args)?,
@@ -1745,6 +1875,9 @@ mod tests {
             split_context_words(&pause),
             Some((&pause[..2], "clipboard", &pause[3..]))
         );
+        let keep = ["My", "Work", "keep", "ab", "audio"];
+        let split = split_context_words(&keep);
+        assert_eq!(split, Some((&keep[..2], "keep", &keep[3..])));
         assert_eq!(split_context_words(&["forget", "ab"]), None);
         assert_eq!(split_context_words(&["Work", "rename"]), None);
     }

@@ -22,7 +22,7 @@ use tracing::{debug, warn};
 
 use crate::audio::{AudioSource, Destination, VirtualMicrophone};
 use crate::clip::ClipInfo;
-use crate::context::{Action, ContextItem, ContextReport};
+use crate::context::{Action, ContextItem, ContextPlan, ContextReport};
 use crate::desktop::{DesktopAbilities, Monitor};
 use crate::files::TransferInfo;
 use crate::kvm::Side;
@@ -320,6 +320,10 @@ pub struct ContextInfo {
     /// device.
     #[serde(default)]
     pub quiet: bool,
+    /// What switching sets here as values, and what of it is different now.
+    /// `None` from a service that predates it.
+    #[serde(default)]
+    pub plan: Option<ContextPlan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

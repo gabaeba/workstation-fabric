@@ -663,7 +663,9 @@ impl Ui {
         kind: Kind,
     ) -> Stateful<Div> {
         let label = label.into();
-        self.frame(id, kind).aria_label(label.clone()).child(label)
+        self.frame(id, kind)
+            .aria_label(label.clone())
+            .child(div().min_w(px(0.)).child(label))
     }
 
     /// A button with an icon before its label.
@@ -872,7 +874,7 @@ impl Ui {
             .focusable()
             .tab_stop(!self.modal)
             .focus_visible(self.ring())
-            .child(label)
+            .child(div().min_w(px(0.)).child(label))
     }
 
     /// How a choice of a segmented control looks.
@@ -1198,11 +1200,14 @@ impl Ui {
             .rounded(self.group_radius())
     }
 
+    /// What a group leaves free beside its rows.
+    pub fn group_pad(&self) -> f32 {
+        if self.compact() { 14. } else { 20. }
+    }
+
     /// A card around rows made with [`Ui::item`].
     pub fn group(&self) -> Div {
-        self.card()
-            .px(px(if self.compact() { 14. } else { 20. }))
-            .py(self.pad(6.))
+        self.card().px(px(self.group_pad())).py(self.pad(6.))
     }
 
     /// A row of a group or list: an icon, words and an action, under a line

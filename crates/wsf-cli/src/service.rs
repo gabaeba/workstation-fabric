@@ -410,6 +410,7 @@ impl Service {
                     saved_at: c.context.saved_at,
                     actions: c.context.actions.clone(),
                     quiet: c.context.quiet,
+                    plan: Some(c.plan),
                 })
                 .collect(),
             context_report: contexts.report,

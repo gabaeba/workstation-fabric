@@ -40,8 +40,8 @@ mod linux {
         ClipInfo, ClipKind, ClipPeer, ClipProblem, ClipState, Pixels, encode_png,
     };
     use wsf_core::context::{
-        Action, ContextAction, ContextItem, ContextReport, DeviceOutcome, DeviceReport, ItemKind,
-        ItemReport,
+        Action, Context, ContextAction, ContextReport, DeviceOutcome, DeviceReport, ItemReport,
+        describe_setup,
     };
     use wsf_core::control::{
         AudioInfo, AudioOutputInfo, ContextInfo, DeviceInfo, DisplayInfo, EventLine, KeyMapInfo,
@@ -50,7 +50,7 @@ mod linux {
     };
     use wsf_core::desktop::{Area, DesktopAbilities, Monitor};
     use wsf_core::files::{Direction, Problem, TransferInfo, TransferState, queued_line};
-    use wsf_core::kvm::Side;
+    use wsf_core::kvm::{AudioListen, Placement, Setup, Side, ViewAssignment};
     use wsf_core::protocol::ScreenInfo;
     use wsf_core::video::{DisplayMode, DisplayTarget, VirtualCameraState};
     use wsf_core::{AudioRole, DeviceId, DiscoveredPeer, DisplayRole, PairedPeer};
@@ -261,14 +261,14 @@ mod linux {
             },
             lines: lines(mac),
             contexts: contexts(mac, linux),
-            context_report: Some(context_report(this, mac, linux)),
+            context_report: None,
             context_busy: false,
             // As on GNOME: no window placement. Monitors found once.
             desktop: DesktopAbilities {
                 launch: None,
                 place: Some(
                     "this desktop gives no app a way to place another app's windows (wsf can \
-                     on sway, Hyprland and KDE Plasma 6; GNOME has none)"
+                     on sway, Hyprland, KDE Plasma 6 and in X11 sessions; GNOME has none)"
                         .into(),
                 ),
                 monitors: None,
@@ -499,116 +499,243 @@ mod linux {
 
     const WORK: &str = "3f9a0c27d1e84b6a9c5d2e1f0a7b8c6d";
     const GAMING: &str = "a41c6e0b93f25d7880e1c4b2f6d93a05";
+    const LONG: &str = "77d0c1a2b3e4f5061728394a5b6c7d8e";
 
-    /// "Work", active and changed since: a view the Mac refuses and the
-    /// Mac's sound playing. "Gaming" names only the Mac.
-    fn contexts(mac: DeviceId, linux: DeviceId) -> Vec<ContextInfo> {
-        let item = |kind, text: &str, state: Option<&str>| ContextItem {
-            text: text.into(),
-            state: state.map(String::from),
-            kind,
-        };
-        let editor = "/usr/share/code/code".to_string();
-        vec![
-            ContextInfo {
-                id: WORK.into(),
-                name: "Work".into(),
-                devices: vec![mac, linux],
-                active: true,
-                matches: false,
-                items: vec![
-                    item(ItemKind::Placement, "MacBook Pro placed on the left", None),
-                    item(ItemKind::KeyMap, "key map for MacBook Pro", None),
-                    item(
-                        ItemKind::Display,
-                        "screen 2560x1440 at 2560,0 shows a new 2560x1440 display of MacBook Pro",
-                        Some("waiting (refused: not allowed)"),
-                    ),
-                    item(
-                        ItemKind::Sound,
-                        "MacBook Pro's sound plays on the speakers, volume 70",
-                        Some("running"),
-                    ),
-                ],
-                clipboard_off: vec![linux],
-                saved_at: 1_797_400_000,
-                actions: vec![
-                    Action::Launch {
-                        program: editor.clone(),
-                        args: Vec::new(),
-                    },
-                    Action::Place {
-                        program: editor,
-                        monitor: screen(2560),
-                        area: Area::Left,
-                    },
-                    Action::MonitorInput {
-                        monitor: "GSM-5b7f-0".into(),
-                        name: "LG HDR 4K".into(),
-                        input: 0x12,
-                    },
-                ],
-                quiet: true,
-            },
-            ContextInfo {
-                id: GAMING.into(),
-                name: "Gaming".into(),
-                devices: vec![mac],
-                active: false,
-                matches: false,
-                items: vec![item(
-                    ItemKind::Display,
-                    "screen 2560x1440 at 0,0 shows screen 1512x982 at 0,0 of MacBook Pro",
-                    None,
-                )],
-                clipboard_off: Vec::new(),
-                saved_at: 1_797_300_000,
-                actions: Vec::new(),
-                quiet: false,
-            },
-        ]
+    /// What this PC shows and plays now in the fixture.
+    fn setup_now(mac: DeviceId) -> Setup {
+        Setup {
+            peers: vec![Placement {
+                id: mac,
+                side: Side::Left,
+            }],
+            views: vec![ViewAssignment {
+                slot: 0,
+                peer: mac,
+                monitor: screen(2560),
+                target: DisplayTarget::Virtual(DisplayMode {
+                    width: 2560,
+                    height: 1440,
+                    refresh_mhz: 60_000,
+                    scale_milli: 1000,
+                }),
+            }],
+            keys: Vec::new(),
+            listens: vec![AudioListen {
+                peer: mac,
+                source: AudioSource::System,
+                volume: 70,
+                muted: false,
+                to: Destination::Speakers,
+            }],
+        }
     }
 
-    /// The last switch to "Work": the Mac failed one item, the Linux
-    /// workstation was offline.
-    fn context_report(this: DeviceId, mac: DeviceId, linux: DeviceId) -> ContextReport {
-        let done = |item: &str, error: Option<&str>| ItemReport {
-            item: item.into(),
-            error: error.map(String::from),
+    /// A context with what switching to it from the fixture changes while
+    /// `active` holds; its items without a state, unless it is that one.
+    fn saved(context: &Context, now: &Setup, active: Option<&Context>) -> ContextInfo {
+        let is_active = active.is_some_and(|a| a.id == context.id);
+        let plan = context.plan(now, active);
+        let name = |id: DeviceId| match id.0[0] {
+            0xaa => "MacBook Pro".to_string(),
+            _ => "Linux workstation".to_string(),
         };
-        ContextReport {
-            id: WORK.parse().expect("a context's ID"),
-            name: "Work".into(),
-            op: ContextAction::Switch,
-            devices: vec![
-                DeviceReport {
-                    device: this,
-                    name: "Desktop PC".into(),
-                    outcome: DeviceOutcome::Done {
-                        items: vec![done("a", None), done("b", None), done("c", None)],
-                    },
+        let runs = is_active.then(|| "running".to_string());
+        ContextInfo {
+            id: context.id.to_string(),
+            name: context.name.clone(),
+            devices: context.devices.clone(),
+            active: is_active,
+            matches: plan.differences.is_empty(),
+            items: describe_setup(
+                &context.setup,
+                &name,
+                &[screen(0), screen(2560)],
+                &|_| runs.clone(),
+                &|_| runs.clone(),
+            ),
+            clipboard_off: context.clipboard_off.clone(),
+            saved_at: context.saved_at,
+            actions: context.actions.clone(),
+            quiet: context.quiet,
+            plan: Some(plan),
+        }
+    }
+
+    fn context(id: &str, name: &str, devices: &[DeviceId], setup: Setup) -> Context {
+        Context {
+            id: id.parse().expect("a context's ID"),
+            name: name.into(),
+            devices: devices.to_vec(),
+            setup,
+            clipboard_off: Vec::new(),
+            saved_at: 1_797_400_000,
+            actions: Vec::new(),
+            quiet: false,
+        }
+    }
+
+    /// "Work" remembers another volume than the one now; "Gaming" gives all
+    /// back to this PC and pauses the clipboard.
+    fn work_and_gaming(mac: DeviceId, linux: DeviceId) -> [Context; 2] {
+        let mut setup = setup_now(mac);
+        setup.listens[0].volume = 60;
+        let editor = "/usr/share/code/Code".to_string();
+        let work = Context {
+            clipboard_off: vec![linux],
+            actions: vec![
+                Action::Launch {
+                    program: editor.clone(),
+                    args: Vec::new(),
                 },
-                DeviceReport {
-                    device: mac,
-                    name: "MacBook Pro".into(),
-                    outcome: DeviceOutcome::Done {
-                        items: vec![
-                            done("a", None),
-                            done("b", None),
-                            done(
-                                "Desktop PC's microphone plays on the virtual microphone",
-                                Some("the virtual microphone is not installed"),
-                            ),
-                        ],
-                    },
+                Action::Place {
+                    program: editor,
+                    monitor: screen(0),
+                    area: Area::Left,
                 },
-                DeviceReport {
-                    device: linux,
-                    name: "Linux workstation".into(),
-                    outcome: DeviceOutcome::NotConnected,
+                Action::MonitorInput {
+                    monitor: "GSM-5b7f-0".into(),
+                    name: "LG HDR 4K".into(),
+                    input: 0x12,
                 },
             ],
+            ..context(WORK, "Work", &[mac, linux], setup)
+        };
+        let gaming = Context {
+            clipboard_off: vec![mac, linux],
+            actions: vec![Action::Launch {
+                program: "/usr/games/Steam".into(),
+                args: Vec::new(),
+            }],
+            ..context(GAMING, "Gaming", &[mac], Setup::default())
+        };
+        [work, gaming]
+    }
+
+    fn contexts(mac: DeviceId, linux: DeviceId) -> Vec<ContextInfo> {
+        let both = work_and_gaming(mac, linux);
+        let now = setup_now(mac);
+        both.iter()
+            .map(|c| saved(c, &now, Some(&both[0])))
+            .collect()
+    }
+
+    fn device_report(device: DeviceId, name: &str, outcome: DeviceOutcome) -> DeviceReport {
+        DeviceReport {
+            device,
+            name: name.into(),
+            outcome,
         }
+    }
+
+    fn done(items: &[(&str, Option<&str>)]) -> DeviceOutcome {
+        let item = |(item, error): &(&str, Option<&str>)| ItemReport {
+            item: item.to_string(),
+            error: error.map(String::from),
+        };
+        DeviceOutcome::Done {
+            items: items.iter().map(item).collect(),
+        }
+    }
+
+    /// Pictures of the Contexts page alone: what it shows, the fixture, and
+    /// what is chosen or open.
+    #[allow(clippy::type_complexity)]
+    fn context_pages() -> Vec<(&'static str, Snapshot, fn(&mut MainWindow))> {
+        let base = fixture(false);
+        let this = base.device.id;
+        let (mac, linux) = (DeviceId([0xaa; 32]), DeviceId([0xbb; 32]));
+        let [work, gaming] = work_and_gaming(mac, linux);
+        let report = |id: &str, name: &str, devices| {
+            Some(ContextReport {
+                id: id.parse().expect("a context's ID"),
+                name: name.into(),
+                op: ContextAction::Switch,
+                devices,
+            })
+        };
+
+        // The Mac did not do all, the Linux workstation refused, and the display
+        // that this PC asked for does not run.
+        let mut partly = base.clone();
+        let display = &mut partly.contexts[0].items[1];
+        display.state = Some("waiting (refused: not allowed)".into());
+        partly.context_report = report(
+            WORK,
+            "Work",
+            vec![
+                device_report(this, "Desktop PC", done(&[("a", None), ("b", None)])),
+                device_report(
+                    mac,
+                    "MacBook Pro",
+                    done(&[
+                        ("a", None),
+                        (
+                            "Desktop PC's microphone plays on the virtual microphone",
+                            Some("the virtual microphone is not installed"),
+                        ),
+                    ]),
+                ),
+                device_report(linux, "Linux workstation", DeviceOutcome::NotAllowed),
+            ],
+        );
+
+        // After the switch to "Gaming", of which the Mac has no part.
+        let mut switched = base.clone();
+        let none = Setup::default();
+        switched.contexts = [&work, &gaming]
+            .map(|c| saved(c, &none, Some(&gaming)))
+            .into();
+        switched.displays.clear();
+        switched.audio.clear();
+        switched.peers[0].placement = None;
+        switched.context_report = report(
+            GAMING,
+            "Gaming",
+            vec![
+                device_report(
+                    this,
+                    "Desktop PC",
+                    done(&[("a", None), ("b", None), ("c", None), ("d", None)]),
+                ),
+                device_report(mac, "MacBook Pro", DeviceOutcome::Unknown),
+            ],
+        );
+
+        // Many, one with the longest name, which shows the Mac on a monitor
+        // that is gone.
+        let long = "Color grading with both reference screen";
+        let mut many = base.clone();
+        let mut setup = setup_now(mac);
+        setup.views[0].monitor = screen(5120);
+        setup.peers[0].side = Side::Above;
+        let grading = context(LONG, long, &[mac], setup);
+        let now = setup_now(mac);
+        many.contexts.push(saved(&grading, &now, Some(&work)));
+        for (i, name) in ["Calls", "Writing", "Presentation", "Night", "Travel desk"]
+            .iter()
+            .enumerate()
+        {
+            let id = format!("{:032x}", i + 1);
+            let context = context(&id, name, &[], Setup::default());
+            many.contexts.push(saved(&context, &now, Some(&work)));
+        }
+
+        let mut older = base.clone();
+        older.contexts.iter_mut().for_each(|c| c.plan = None);
+        let mut long_name = base.clone();
+        long_name.contexts[1].name = long.into();
+        long_name.peers[0].peer.name = LONG_NAME.into();
+        vec![
+            ("active", base.clone(), |_| {}),
+            ("other", base.clone(), |view| view.choose_context(GAMING)),
+            ("more", base.clone(), |view| view.open_context_more(WORK)),
+            ("delete", base.clone(), |view| view.ask_to_delete(WORK)),
+            ("partly", partly, |_| {}),
+            ("switched", switched, |_| {}),
+            ("list", many, |view| view.choose_context(LONG)),
+            ("name", long_name, |view| view.choose_context(GAMING)),
+            ("older", older, |_| {}),
+        ]
     }
 
     /// The Updates card after a check: a newer release this copy can install, the `.deb`'s
@@ -823,7 +950,6 @@ estimated: network one way 1.4 ms (half the round trip), capture to presented 12
         first.displays.clear();
         first.audio.clear();
         first.contexts.clear();
-        first.context_report = None;
         first.transfers.clear();
         first.keymaps.clear();
         first.peer_screens.clear();
@@ -952,16 +1078,20 @@ estimated: network one way 1.4 ms (half the round trip), capture to presented 12
             let open = |view: &mut MainWindow, _: &mut gpui::Context<MainWindow>| view.unfold(key);
             render_with(cx, fixture(false), page, dark, |_| {}, open, 1000., &path);
         }
-        for (page, menu) in [
-            (Page::Contexts, format!("context-{WORK}-more")),
-            (Page::Sound, format!("sound-{mac}-audio-to")),
-        ] {
-            let path = dir.join(format!("{}-menu-{theme}.png", page.slug()));
-            let open = |view: &mut MainWindow, _: &mut gpui::Context<MainWindow>| {
-                view.open_menu(&menu);
-            };
-            render_with(cx, fixture(false), page, dark, |_| {}, open, 720., &path);
-        }
+        let path = dir.join(format!("sound-menu-{theme}.png"));
+        let open = |view: &mut MainWindow, _: &mut gpui::Context<MainWindow>| {
+            view.open_menu(&format!("sound-{mac}-audio-to"));
+        };
+        render_with(
+            cx,
+            fixture(false),
+            Page::Sound,
+            dark,
+            |_| {},
+            open,
+            720.,
+            &path,
+        );
         cx.update(wsf_app::ui::bind_keys);
         for page in [Page::Devices, Page::Sound, Page::Appearance] {
             let path = dir.join(format!("{}-focus-{theme}.png", page.slug()));
@@ -1235,18 +1365,17 @@ estimated: network one way 1.4 ms (half the round trip), capture to presented 12
                 2100.,
                 &path,
             );
-            // "Gaming" opened instead of the active "Work".
-            let path = dir.join(format!("contexts-other-{theme}.png"));
-            render_with(
-                &mut cx,
-                fixture(false),
-                Page::Contexts,
-                dark,
-                |_| {},
-                |view, _| view.open_card(GAMING),
-                1100.,
-                &path,
-            );
+            // The states of the Contexts page, as it opens and as a whole.
+            for (name, snapshot, open) in context_pages() {
+                for (size, height) in [("", 720.), ("-whole", 1500.)] {
+                    let path = dir.join(format!("contexts-{name}{size}-{theme}.png"));
+                    let snapshot = snapshot.clone();
+                    let open =
+                        |view: &mut MainWindow, _: &mut gpui::Context<MainWindow>| open(view);
+                    let page = Page::Contexts;
+                    render_with(&mut cx, snapshot, page, dark, |_| {}, open, height, &path);
+                }
+            }
             // The whole Clipboard page.
             let path = dir.join(format!("clipboard-full-{theme}.png"));
             render(

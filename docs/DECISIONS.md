@@ -2061,7 +2061,7 @@ switch would grant rights).
 Would change: users who want to edit another device's part from one place;
 a need to catch up a device that was offline during a switch.
 
-## D59. Switching across devices: one stream per request, a new permission (2026-12-21)
+## D59. Switching across devices: one stream per request, a new permission (2026-12-21, extended by D92)
 
 Decided without review on 2026-12-21.
 
@@ -2155,7 +2155,7 @@ Decided without review on 2026-12-21.
    Focus (no public contract, and they change between releases).
    Would change: a public API on Windows or macOS.
 
-## D61. Contexts in the app: a page, a typed name, a tray submenu (2026-12-21)
+## D61. Contexts in the app: a page, a typed name, a tray submenu (2026-12-21, point 1 amended by D92)
 
 Decided without review on 2026-12-21.
 
@@ -2916,7 +2916,7 @@ Rejected: a switch for it. "Clear" and turning off sharing cover it.
 
 Would change: a wish to keep some copies (then chosen ones, by hand).
 
-## D78. A design system for the window (2026-12-22)
+## D78. A design system for the window (2026-12-22, point 5 for contexts amended by D92)
 
 Every page drew its own rows, cards and sizes from one set of colors. At the
 smallest window the name of a device stood one letter per line, a permission
@@ -3389,3 +3389,42 @@ Rejected:
   would need the English anyway.
 
 The translations were not read by native speakers.
+
+## D92. Contexts show what a switch does first, and one volume can be kept (2026-12-24)
+
+Decided on 2026-12-24. A card could say "Active, changed since" and "Applied" at once, and
+neither told whether pressing Reapply would turn the sound up, take a display away or move
+windows. What a context sets was folded under it.
+
+1. **The service says the differences as values.** `Context::plan` gives the placements and
+   displays of this device's part and one `Difference` per placement, key map, monitor and
+   sound, with what is now and what the context sets. They are built from the steps of
+   `changes`, which a switch runs, so that a preview cannot say something else than the
+   switch does. The clipboard pauses and the quiet rule are compared with those of the active
+   context and come after. That a peer has another key map is said, not what is in it. The app
+   never reads the English descriptions for this.
+2. **Looking changes nothing.** It compares what the service holds. No monitor is asked, no
+   program started and no peer contacted, so what a peer will do is not known here: the page
+   says for each one that it applies its own setup (D58).
+3. **One page for the chosen context** instead of a card for each (D61 point 1, D78 point 5):
+   the button that switches, what the last operation did, the drawing of the Arrangement
+   page for the setup of the context, what changes, the actions that run again even where
+   nothing changes, the members, and folded under it everything else. Choosing a context only
+   shows it. The contexts stand in the order they were saved, so a switch does not move them;
+   more than five, or names that do not fit, become a list. The tray and the command line
+   switch at once, as before.
+4. **Keep one volume.** `context <context> keep <device> audio|microphone <to> <saved> <now>`
+   writes the volume of now into this device's part of the active context. Under the context
+   lock it checks the context, the device, the sound, where it plays and both volumes, and
+   refuses if one of them is no longer what the page showed: a second change must not be
+   overwritten. No peer is asked, no action runs, nothing plays differently and the time the
+   context was saved stays. Only volumes, because they are what changes by hand during a call; a
+   display that moves can push out another one.
+5. **What was asked for is told from what runs.** A display or sound of the active context that
+   does not run has a line with its state, also when the switch went well.
+
+An app that meets a service without `plan` lists what the context sets, as before, without the
+drawing, the differences and the button to keep a volume.
+
+Rejected: reading the descriptions that the service writes for people; asking the peers for
+their setups, which D58 keeps on each device; keeping any difference, for the reason in point 4.

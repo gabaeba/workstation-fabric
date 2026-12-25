@@ -299,6 +299,21 @@ fn a_test_tone_is_heard_between_two_nodes() {
         "sound of this device heard by {listener_id} alpha: running"
     ));
 
+    // The volume of now in the active context: as the app sends it, then as a
+    // person types it.
+    listener.send("context save Desk setup");
+    listener.expect("context Desk setup: this device: saved this device's setup: 1 sound");
+    listener.send("context switch Desk setup");
+    listener.expect("context Desk setup: this device: nothing to change");
+    listener.send(&format!("volume {source_id} 35"));
+    listener.send(&format!(
+        "context Desk setup keep {source_id} audio virtual-mic 100 35"
+    ));
+    listener.expect("context Desk setup now keeps beta's sound at volume 35; nothing else changed");
+    listener.send(&format!("volume {source_id} 20"));
+    listener.send(&format!("context Desk setup keep {source_id}"));
+    listener.expect("context Desk setup now keeps beta's sound at volume 20");
+
     source.send(&format!("deny {listener_id} audio"));
     source.expect(&format!(
         "{listener_id} alpha stopped listening to the sound of this device: permission withdrawn"
@@ -571,6 +586,11 @@ fn two_nodes_pair_ping_restart_unpair() {
     a.expect("context Desk setup, ID ");
     a.expect(&format!("devices: {b_short} beta"));
     a.expect("  key map for beta");
+    a.expect("switching to it now would change nothing set here");
+    a.send(&format!("keymap {b_short} clear"));
+    a.send("context show desk setup");
+    a.expect("switching to it now would change here:");
+    a.expect("  key map for beta: none -> set");
 
     a.send(&format!("unpair {b_short}"));
     a.expect(&format!("unpaired {b_short}"));

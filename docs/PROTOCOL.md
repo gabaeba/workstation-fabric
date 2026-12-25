@@ -1347,7 +1347,10 @@ the other devices, `active`, `matches` (the setup is what switching sets),
 `items` (text, kind, and for the active context the live state of each
 display and sound), `clipboard_off`, `saved_at`, `actions` (its local
 actions in order, as `context show` numbers them, each with its `kind` and
-fields as `contexts.json` stores them), `quiet`), `context_report` (the last
+fields as `contexts.json` stores them), `quiet`, `plan` (null from a service that
+predates it: `placements` and `views` as the part holds them, and `differences`, what
+a switch would change here now: `place`, `key_map`, `view`, `sound` with `from` and
+`to`, then `clipboard` with `paused` and `quiet` with `on`)), `context_report` (the last
 operation started here that ended: per device what it did), `context_busy`
 (an operation started here waits for devices), `desktop` (for `launch`,
 `place`, `monitors` and `quiet`: null where this device can, otherwise why

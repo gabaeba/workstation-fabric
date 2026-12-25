@@ -963,6 +963,12 @@ A device applies only its own part and forwards nothing: no chains (D15).
   holds some stays, without the peer among its devices, and the report says
   so.
 
+Keeping a volume in the active context (D92) is a command of this device alone:
+a peer has no request for it, none is asked, and it writes only the volume of one
+sound that is still as the user saw it. What a switch would change is told to the
+clients on this device, never to a peer; that a key map differs is told, not what
+is in it.
+
 Permissions are never part of a context: no switch grants a right.
 `peers.json` never changes because of a context.
 

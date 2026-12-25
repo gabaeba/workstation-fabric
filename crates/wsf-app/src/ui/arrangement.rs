@@ -38,7 +38,12 @@ impl MainWindow {
                 "no-monitors",
                 tr!("This {kind} reported no monitors.", kind),
             )),
-            false => self.drawing(ui, &s),
+            false => {
+                let height = (ui.page_width() / 4.)
+                    .min(ui.window.height * 0.4)
+                    .clamp(HEIGHT.0, HEIGHT.1);
+                self.drawing(ui, &s, ui.page_width(), height)
+            }
         };
         let devices: Vec<(usize, Div)> = paired
             .iter()
@@ -70,17 +75,15 @@ impl MainWindow {
     }
 
     /// The monitors to scale, the placed devices beside them with an arrow
-    /// over the edge the pointer crosses, and the same in a sentence.
-    fn drawing(&self, ui: &Ui, s: &Snapshot) -> Stateful<Div> {
+    /// over the edge the pointer crosses, and the same in a sentence. `width` is
+    /// all it takes, `height` what is above the sentence.
+    pub(super) fn drawing(&self, ui: &Ui, s: &Snapshot, width: f32, height: f32) -> Stateful<Div> {
         let t = ui.t;
         let os = std::env::consts::OS;
         let kind = model::device_kind(os);
         let caption = model::crossing_caption(s, os);
         // The model lays out without the zoom; `px` puts it back.
-        let height = (ui.page_width() / 4.)
-            .min(ui.window.height * 0.4)
-            .clamp(HEIGHT.0, HEIGHT.1);
-        let c = model::canvas(s, ui.page_width() - 2., height - STAND);
+        let c = model::canvas(s, width - 2., height - STAND);
         let at = |r: Rect| {
             div()
                 .absolute()

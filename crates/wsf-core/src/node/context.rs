@@ -12,9 +12,9 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::context::{
-    Change, Context, ContextItem, DeviceOutcome, DeviceReport, ItemReport, MAX_CONTEXT_DEVICES,
-    MAX_CONTEXTS, changes, counts, dedup, describe_setup, local_name, peer_name, sanitize_items,
-    saved_item,
+    Change, Context, ContextItem, ContextPlan, DeviceOutcome, DeviceReport, ItemReport, KeepVolume,
+    MAX_CONTEXT_DEVICES, MAX_CONTEXTS, changes, counts, dedup, describe_setup, local_name,
+    peer_name, sanitize_items, saved_item,
 };
 use crate::kvm::{AudioListen, Setup, ViewAssignment};
 use crate::protocol::{ContextOp, ContextReject, ContextReply, ContextRequest, contexts_supported};
@@ -39,6 +39,8 @@ pub struct ContextStatus {
     /// What switching to it sets here. For the active context, displays and
     /// sounds carry the state of their stream now.
     pub items: Vec<ContextItem>,
+    /// The same as values, and what of it a switch would change now.
+    pub plan: ContextPlan,
 }
 
 /// Paired peers' names, to describe items.
@@ -114,6 +116,7 @@ impl Node {
         };
         let (no_view, no_listen) = (|_: &ViewAssignment| None, |_: &AudioListen| None);
         let name = |id| name_of(&names, id);
+        let policies = list.iter().find(|c| Some(c.id) == active).cloned();
         let contexts = list.into_iter().map(|context| {
             let is_active = Some(context.id) == active;
             let setup = &context.setup;
@@ -125,6 +128,7 @@ impl Node {
                 active: is_active,
                 matches: changes(&current, &context.setup).is_empty(),
                 items,
+                plan: context.plan(&current, policies.as_ref()),
                 context,
             }
         });
@@ -306,6 +310,38 @@ impl Node {
         found?;
         self.inner.refresh_policies(&mut st);
         Ok(())
+    }
+
+    /// Saves the volume that a sound has now in the active context, and nothing
+    /// else: no peer is asked and nothing plays differently. Refused unless all
+    /// is as `keep` says, so that it never overwrites another change.
+    pub async fn keep_volume(&self, id: ContextId, keep: KeepVolume) -> Result<()> {
+        let _one = self.inner.context_lock.lock().await;
+        let mut st = self.inner.lock();
+        let context = st.contexts.get(id).ok_or_else(|| unknown(id))?;
+        if st.contexts.active().is_none_or(|c| c.id != id) {
+            let name = &context.name;
+            return Err(Error::Config(format!("context {name} is not active here")));
+        }
+        let plays = |l: &AudioListen| (l.peer, l.source, l.to) == (keep.peer, keep.source, keep.to);
+        let volume = |listens: &[AudioListen]| {
+            let found = listens.iter().find(|l| plays(l));
+            found.map(|l| l.volume)
+        };
+        if volume(&context.setup.listens) != Some(keep.saved)
+            || volume(st.layout.listens()) != Some(keep.now)
+        {
+            return Err(Error::Config(
+                "that sound or its volume changed meanwhile; nothing was saved".into(),
+            ));
+        }
+        st.contexts.edit(|list, _| {
+            let parts = list.iter_mut().filter(|c| c.id == id);
+            let listens = parts.flat_map(|c| &mut c.setup.listens);
+            listens
+                .filter(|l| plays(l))
+                .for_each(|l| l.volume = keep.now);
+        })
     }
 
     /// Removes `peer` from the devices the context names here. Only on this

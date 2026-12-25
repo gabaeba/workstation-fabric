@@ -969,6 +969,11 @@ pub struct MainWindow {
     name_focus: FocusHandle,
     /// The field just opened: the next render focuses it.
     focus_name: bool,
+    /// The context that the Contexts page shows, by ID; `None`: the active one.
+    context: Option<String>,
+    /// The context whose "More" is open, by ID.
+    context_more: Option<String>,
+    more_focus: FocusHandle,
     /// The context whose Delete asks for confirmation, by ID.
     confirm_delete: Option<String>,
     /// An open chooser of a context's card, with the context's ID.
@@ -1126,6 +1131,9 @@ impl MainWindow {
             name: None,
             name_focus: cx.focus_handle().tab_stop(true),
             focus_name: false,
+            context: None,
+            context_more: None,
+            more_focus: cx.focus_handle(),
             confirm_delete: None,
             action_chooser: None,
             list_files: None,
@@ -1172,8 +1180,26 @@ impl MainWindow {
         self.list_files = Some(files);
     }
 
-    /// For renders: opens the card of the context with this ID.
+    /// For renders: shows the context with this ID.
+    pub fn choose_context(&mut self, context: &str) {
+        self.context = Some(context.to_string());
+    }
+
+    /// For renders: shows a context with "More" open.
+    pub fn open_context_more(&mut self, context: &str) {
+        self.choose_context(context);
+        self.context_more = Some(context.to_string());
+    }
+
+    /// For renders: asks whether to delete a context.
+    pub fn ask_to_delete(&mut self, context: &str) {
+        self.open_context_more(context);
+        self.confirm_delete = Some(context.to_string());
+    }
+
+    /// For renders: shows a context with everything it holds.
     pub fn open_card(&mut self, context: &str) {
+        self.choose_context(context);
         self.unfolded.insert(format!("context-{context}").into());
     }
 
@@ -1286,9 +1312,7 @@ impl MainWindow {
         self.scroll.handle.set_offset(Point::default());
         self.menu = None;
         self.color = None;
-        self.confirm_delete = None;
-        self.name = None;
-        self.action_chooser = None;
+        self.close_context_parts();
         cx.notify();
     }
 
@@ -1376,9 +1400,17 @@ impl MainWindow {
         if self.dialog == Some(Dialog::RenameTheme) {
             return self.close_dialog(window, cx);
         }
-        self.name = None;
+        // Back to where the field was opened, if that still shows.
+        let renamed = matches!(
+            self.name.take().map(|n| n.name_for),
+            Some(EditFor::Line(NameFor::Rename(_)))
+        );
         self.color = None;
-        window.focus(&self.focus, cx);
+        let back = match renamed {
+            true => &self.more_focus,
+            false => &self.focus,
+        };
+        window.focus(back, cx);
         cx.notify();
     }
 
@@ -1930,6 +1962,32 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// The drawing of a context stands inside its card, however narrow that is.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "GPUI records element bounds only in debug builds"
+    )]
+    fn the_drawing_of_a_context_stays_inside_its_card(cx: &mut TestAppContext) {
+        let mut mac = crate::model::tests::online_mac();
+        mac.placement = Some(wsf_core::kvm::Side::Left);
+        let (store, _, _, cx) = connected(cx, vec![mac], Page::Contexts);
+        store.update(cx, |s, cx| {
+            let mut snapshot = s.snapshot.clone().unwrap();
+            snapshot.contexts = vec![crate::model::tests::previewed("Work")];
+            s.apply(FromService::Snapshot(Box::new(snapshot)));
+            cx.notify();
+        });
+        for width in [1100., 700., 460.] {
+            cx.simulate_resize(size(px(width), px(720.)));
+            cx.run_until_parked();
+            let page = cx.debug_bounds("page").unwrap();
+            let canvas = cx.debug_bounds("canvas").unwrap();
+            let sides = (canvas.left() - page.left(), page.right() - canvas.right());
+            assert!(sides.0 > px(0.) && sides.0 == sides.1, "{sides:?}");
+        }
+    }
+
     /// The console lines sent since the last call.
     fn lines(sent: &async_channel::Receiver<ToService>) -> Vec<String> {
         std::iter::from_fn(|| sent.try_recv().ok())
@@ -2097,24 +2155,13 @@ mod tests {
         ignore = "GPUI records element bounds only in debug builds"
     )]
     fn the_volume_follows_the_hand_and_then_the_service(cx: &mut TestAppContext) {
-        use wsf_core::control::AudioInfo;
         let mac = crate::model::tests::online_mac();
         let id = mac.peer.id;
         let (store, _, sent, cx) = connected(cx, vec![mac], Page::Sound);
         store.update(cx, |s, cx| {
             let mut snapshot = s.snapshot.clone().unwrap();
             snapshot.running.audio = true;
-            snapshot.audio = vec![AudioInfo {
-                role: wsf_core::AudioRole::Listener,
-                peer: id,
-                source: AudioSource::System,
-                state: "running".into(),
-                config: None,
-                volume: 70,
-                muted: false,
-                to: Default::default(),
-                stats: Vec::new(),
-            }];
+            snapshot.audio = vec![crate::model::tests::playing(id)];
             s.apply(FromService::Snapshot(Box::new(snapshot)));
             cx.notify();
         });
@@ -2266,57 +2313,141 @@ mod tests {
         ignore = "GPUI records element bounds only in debug builds"
     )]
     fn a_menu_takes_the_arrow_keys_and_closes_from_its_button(cx: &mut TestAppContext) {
+        use wsf_core::audio::VirtualMicrophone;
         let mac = crate::model::tests::online_mac();
-        let (store, view, sent, cx) = connected(cx, vec![mac], Page::Contexts);
-        let id = "3f9a0c27d1e84b6a9c5d2e1f0a7b8c6d";
+        let id = mac.peer.id;
+        let (store, view, sent, cx) = connected(cx, vec![mac], Page::Sound);
         store.update(cx, |s, cx| {
             let mut snapshot = s.snapshot.clone().unwrap();
-            snapshot.contexts = vec![wsf_core::control::ContextInfo {
-                id: id.into(),
-                name: "Work".into(),
-                devices: Vec::new(),
-                active: true,
-                matches: true,
-                items: Vec::new(),
-                clipboard_off: Vec::new(),
-                saved_at: 0,
-                actions: Vec::new(),
-                quiet: false,
-            }];
+            snapshot.running.audio = true;
+            snapshot.virtual_microphone = VirtualMicrophone::Ready;
+            snapshot.audio = vec![crate::model::tests::playing(id)];
             s.apply(FromService::Snapshot(Box::new(snapshot)));
             cx.notify();
         });
         cx.run_until_parked();
         let open = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.menu.is_some());
-        let more = "menu-context-3f9a0c27d1e84b6a9c5d2e1f0a7b8c6d-more";
-        click(cx, more);
+        let menu: &'static str = format!("menu-sound-{id}-audio-to").leak();
+        click(cx, menu);
         assert!(open(cx));
-        click(cx, more);
+        click(cx, menu);
         assert!(!open(cx));
 
-        // Another device switches the context meanwhile, and the order changes:
-        // the open menu stays that of the same context.
-        click(cx, more);
+        // Another device comes meanwhile, before this one in the list: the open
+        // menu stays that of the same device.
+        click(cx, menu);
         store.update(cx, |s, cx| {
             let mut snapshot = s.snapshot.clone().unwrap();
-            let mut other = snapshot.contexts[0].clone();
-            other.id = "a41c6e0b93f25d7880e1c4b2f6d93a05".into();
-            other.name = "Gaming".into();
-            snapshot.contexts[0].active = false;
-            snapshot.contexts.push(other);
+            let mut other = snapshot.peers[0].clone();
+            other.peer.id = DeviceId([3; 32]);
+            other.peer.name = "Another".into();
+            snapshot.peers.insert(0, other);
             s.apply(FromService::Snapshot(Box::new(snapshot)));
             cx.notify();
         });
         cx.run_until_parked();
         assert!(open(cx));
         // Up from the first entry goes to the last, and down back again.
-        cx.simulate_keystrokes("up down enter");
+        cx.simulate_keystrokes("up down down enter");
         assert!(!open(cx));
-        assert_eq!(lines(&sent), [format!("context update {id}")]);
+        assert_eq!(lines(&sent), [format!("listen {id} audio virtual-mic")]);
 
-        click(cx, more);
+        click(cx, menu);
         cx.simulate_keystrokes("escape");
         assert!(!open(cx));
         assert!(lines(&sent).is_empty());
+    }
+
+    /// Choosing a context must only show it, and what is pressed then must go to
+    /// that one, whatever another device switches or deletes meanwhile.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "GPUI records element bounds only in debug builds"
+    )]
+    fn a_chosen_context_is_shown_until_it_is_gone(cx: &mut TestAppContext) {
+        use wsf_core::audio::Destination;
+        use wsf_core::context::{Difference, Playing};
+        const WORK: &str = "3f9a0c27d1e84b6a9c5d2e1f0a7b8c6d";
+        const GAMING: &str = "a41c6e0b93f25d7880e1c4b2f6d93a05";
+        let mac = crate::model::tests::online_mac();
+        let peer = mac.peer.id;
+        let (store, view, sent, cx) = connected(cx, vec![mac], Page::Contexts);
+        let edit = |cx: &mut VisualTestContext, change: &dyn Fn(&mut Snapshot)| {
+            store.update(cx, |s, cx| {
+                let mut snapshot = s.snapshot.clone().unwrap();
+                change(&mut snapshot);
+                s.apply(FromService::Snapshot(Box::new(snapshot)));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let playing = |volume| {
+            Some(Playing {
+                to: Destination::Speakers,
+                volume,
+                muted: false,
+            })
+        };
+        edit(cx, &|s| {
+            let context = |id: &str, name, active, differences| {
+                let mut context = crate::model::tests::previewed(name);
+                (context.id, context.active) = (id.into(), active);
+                context.plan.as_mut().unwrap().differences = differences;
+                context
+            };
+            let sound = Difference::Sound {
+                peer,
+                source: AudioSource::System,
+                from: playing(35),
+                to: playing(60),
+            };
+            s.contexts = vec![
+                context(WORK, "Work", true, vec![sound]),
+                context(GAMING, "Gaming", false, Vec::new()),
+            ];
+        });
+        // A second click while the first is on its way sends nothing.
+        click(cx, "context-keep");
+        click(cx, "context-keep");
+        assert_eq!(
+            lines(&sent),
+            [format!("context {WORK} keep {peer} audio speakers 60 35")]
+        );
+
+        click(cx, "context-choice-a41c6e0b93f25d7880e1c4b2f6d93a05");
+        assert!(lines(&sent).is_empty(), "only shown");
+        click(cx, "context-more");
+        // Another device switches, and the list has another order.
+        edit(cx, &|s| {
+            s.contexts.reverse();
+            for c in &mut s.contexts {
+                c.active = false;
+            }
+        });
+        click(cx, "context-update");
+        click(cx, "context-switch");
+        assert_eq!(
+            lines(&sent),
+            [
+                format!("context update {GAMING}"),
+                format!("context switch {GAMING}")
+            ]
+        );
+        click(cx, "context-more-close");
+        assert!(cx.debug_bounds("context-update").is_none());
+        let more = view.read_with(cx, |v, _| v.more_focus.clone());
+        cx.update(|window, _| assert!(more.is_focused(window)));
+
+        // Deleted elsewhere with its question open: nothing of it stays for the
+        // context that shows instead.
+        click(cx, "context-more");
+        click(cx, "context-delete");
+        assert!(cx.debug_bounds("context-delete-confirm").is_some());
+        edit(cx, &|s| s.contexts.retain(|c| c.id == WORK));
+        assert!(cx.debug_bounds("context-delete-confirm").is_none());
+        assert!(cx.debug_bounds("context-update").is_none());
+        click(cx, "context-switch");
+        assert_eq!(lines(&sent), [format!("context switch {WORK}")]);
     }
 }

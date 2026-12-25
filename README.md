@@ -35,8 +35,8 @@ them. Then you can:
 - **Send files** between them.
 - **Keep one from locking while you work on the other**, turn its display on from
   here, or start it over the network when it is off.
-- **Save setups as contexts**, such as Work and Gaming, and switch all the
-  computers at once.
+- **Save setups as contexts**, such as Work and Gaming, see what a switch would
+  change, and switch all the computers at once.
 
 The app speaks English, Portuguese, Spanish, German, French, Russian, Chinese,
 Korean and Japanese. It starts in the language of the system, and **Settings >
@@ -164,7 +164,7 @@ To take the keyboard and mouse back at any time, press **Ctrl+Alt+Shift+F12**
 | Start it when it is off or asleep | Wake-on-LAN, in its firmware and network settings. Also **Settings > Start when I sign in**, so that it connects after you sign in there | **Devices > Wake**, once the two have been connected |
 | Control one computer from several at the same time | Keyboard & mouse for each of them, and **Settings > Let several devices control this PC at once** | Push the pointer across from each. They share one pointer |
 | Type the password when a Windows PC is locked | Keyboard & mouse, and **Settings > Type on this PC's lock screen** on that PC | Push the pointer across and type |
-| Switch whole setups | May switch contexts here | **Contexts > Save current setup**, then switch there or from the tray |
+| Switch whole setups | May switch contexts here | **Contexts > Save current setup**. Choose a context there to see what it changes, then switch; the tray switches at once |
 
 When you control a Mac from a PC, open **Key maps** and turn on **Ctrl is
 Command** so that Ctrl+C and Ctrl+V copy and paste.

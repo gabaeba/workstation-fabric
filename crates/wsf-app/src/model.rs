@@ -12,8 +12,9 @@ use wsf_core::clip::{
     ClipInfo, ClipKind, ClipPeer, ClipProblem, ClipState, MAX_CLIP_BYTES, MAX_CLIP_FILES,
 };
 use wsf_core::context::{
-    self, Action, ContextAction, ContextItem, ContextReport, DeviceOutcome, ItemKind, ItemReport,
-    MAX_ACTION_TEXT, MAX_ARGS, MAX_CONTEXT_NAME,
+    self, Action, ContextAction, ContextItem, ContextPlan, ContextReport, DeviceOutcome,
+    DeviceReport, Difference, ItemKind, ItemReport, KeepVolume, MAX_ACTION_TEXT, MAX_ARGS,
+    MAX_CONTEXT_NAME, Playing, Shown,
 };
 use wsf_core::control::{
     AudioInfo, ContextInfo, DisplayInfo, EventLine, KeyMapInfo, LineKind, OwnershipInfo,
@@ -178,6 +179,12 @@ pub enum Command {
         peer: DeviceId,
         share: bool,
     },
+    /// Save the volume a sound has now in the active context, if all is still
+    /// as it was shown.
+    ContextKeep {
+        id: String,
+        keep: KeepVolume,
+    },
     /// Remove `peer` from the devices the context names here.
     ContextForget {
         id: String,
@@ -263,7 +270,7 @@ fn capability_word(what: Capability) -> &'static str {
 
 impl Command {
     /// Whether the app marks the change as on its way until the service shows
-    /// it: access, control, pairing and what plays or runs here.
+    /// it: access, control, pairing, what plays or runs here and a kept volume.
     pub fn needs_confirmation(&self) -> bool {
         matches!(
             self,
@@ -277,6 +284,7 @@ impl Command {
                 | Command::Mute { .. }
                 | Command::Camera { .. }
                 | Command::Setting { .. }
+                | Command::ContextKeep { .. }
         )
     }
 
@@ -370,6 +378,17 @@ impl Command {
             Command::ContextClipboard { id, peer, share } => {
                 let on = if *share { "on" } else { "off" };
                 format!("context {id} clipboard {peer} {on}")
+            }
+            Command::ContextKeep { id, keep } => {
+                let KeepVolume {
+                    peer,
+                    source,
+                    to,
+                    saved,
+                    now,
+                } = keep;
+                let (source, to) = (source.word(), to.word());
+                format!("context {id} keep {peer} {source} {to} {saved} {now}")
             }
             Command::ContextForget { id, peer } => format!("context {id} forget {peer}"),
             Command::ContextLaunch { id, program, args } => match args.is_empty() {
@@ -1319,7 +1338,8 @@ pub fn sound_running(snapshot: &Snapshot) -> bool {
     snapshot.audio.iter().any(|a| a.state == "running")
 }
 
-/// This device's contexts as listed: the active one first, then by name.
+/// This device's contexts as the tray lists them: the active one first, then by
+/// name.
 pub fn contexts_in_order(snapshot: &Snapshot) -> Vec<&ContextInfo> {
     let mut contexts: Vec<&ContextInfo> = snapshot.contexts.iter().collect();
     contexts.sort_by_key(|c| (!c.active, c.name.to_lowercase(), c.id.clone()));
@@ -1349,12 +1369,13 @@ pub struct SwitchRow {
     pub command: Command,
 }
 
-/// A device the context names: its name, whether it is connected, and the
-/// line that removes it from the context here.
+/// A device the context names: its name, whether it is connected, what a
+/// switch means for it, and the line that removes it from the context here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextDevice {
     pub name: String,
     pub connected: bool,
+    pub part: String,
     pub forget: Command,
 }
 
@@ -1365,9 +1386,12 @@ pub struct ContextCard {
     pub id: String,
     pub name: String,
     pub active: bool,
-    /// "Active", or "Active, changed since" when this device's setup no
-    /// longer matches it.
-    pub state: Option<&'static str>,
+    /// How far this device is from it, or that it only shows.
+    pub state: String,
+    /// "Reapply Work" or "Switch to Gaming".
+    pub switch_label: String,
+    /// What "Update from current setup" saves and whom it asks.
+    pub update_note: String,
     pub devices: Vec<ContextDevice>,
     /// What switching to it sets on this device.
     pub items: Vec<ItemRow>,
@@ -1395,58 +1419,462 @@ impl ContextCard {
     }
 }
 
-/// The contexts of the Contexts page, the active one first.
-pub fn context_cards(snapshot: &Snapshot, os: &str) -> Vec<ContextCard> {
-    let kind = device_kind(os);
-    let cards = contexts_in_order(snapshot).into_iter().map(|c| {
-        let id = c.id.clone();
-        let devices = c.devices.iter().map(|d| ContextDevice {
-            name: peer_name(snapshot, d),
-            connected: (snapshot.peers.iter()).any(|p| p.peer.id == *d && p.session.is_some()),
-            forget: Command::ContextForget {
-                id: id.clone(),
-                peer: *d,
-            },
-        });
-        let clipboard = paired_in_order(snapshot).into_iter().map(|p| {
-            let (peer, allowed) = (p.peer.id, p.peer.allow_clipboard);
-            let shared = !c.clipboard_off.contains(&peer);
-            SwitchRow {
-                title: tr!("Share with {name}", name = p.peer.name),
-                detail: match (allowed, shared) {
-                    (false, _) => tr!("Not allowed on this {kind}", kind),
-                    (true, true) => tr!("Shared as the permission allows").into(),
-                    (true, false) => tr!("Paused while {name} is active", name = c.name),
-                },
-                on: allowed && shared,
-                locked: !allowed,
-                command: Command::ContextClipboard {
-                    id: id.clone(),
-                    peer,
-                    share: !shared,
-                },
-            }
-        });
-        ContextCard {
+/// The contexts to choose from, in the order they were saved, which a switch
+/// does not change: the ID and "Work · Active".
+pub fn context_choices(snapshot: &Snapshot) -> Vec<(String, String)> {
+    let label = |c: &ContextInfo| match c.active {
+        true => tr!("{name} · Active", name = c.name),
+        false => c.name.clone(),
+    };
+    let contexts = snapshot.contexts.iter();
+    contexts.map(|c| (c.id.clone(), label(c))).collect()
+}
+
+/// The context the page shows: the chosen one while it is here, else the
+/// active one, else the first.
+pub fn chosen_context<'a>(snapshot: &'a Snapshot, chosen: Option<&str>) -> Option<&'a ContextInfo> {
+    let find = |wanted: &dyn Fn(&ContextInfo) -> bool| {
+        let mut contexts = snapshot.contexts.iter();
+        contexts.find(|c| wanted(c))
+    };
+    find(&|c| Some(c.id.as_str()) == chosen)
+        .or_else(|| find(&|c| c.active))
+        .or(snapshot.contexts.first())
+}
+
+/// A context on the Contexts page, without what a switch would change
+/// ([`context_preview`]).
+pub fn context_card(snapshot: &Snapshot, c: &ContextInfo, os: &str) -> ContextCard {
+    let (kind, name) = (device_kind(os), &c.name);
+    let id = c.id.clone();
+    let me = &snapshot.device.name;
+    let connected =
+        |d: &DeviceId| (snapshot.peers.iter()).any(|p| p.peer.id == *d && p.session.is_some());
+    let devices = c.devices.iter().map(|d| ContextDevice {
+        name: peer_name(snapshot, d),
+        connected: connected(d),
+        part: match connected(d) {
+            true => tr!(
+                "Will be asked to apply its own setup. This preview covers {me} only.",
+                me
+            ),
+            false => tr!(
+                "Cannot be asked while it is offline. This preview covers {me} only.",
+                me
+            ),
+        },
+        forget: Command::ContextForget {
             id: id.clone(),
-            name: c.name.clone(),
-            active: c.active,
-            state: match (c.active, c.matches) {
-                (false, _) => None,
-                (true, true) => Some(tr!("Active")),
-                (true, false) => Some(tr!("Active, changed since")),
+            peer: *d,
+        },
+    });
+    let clipboard = paired_in_order(snapshot).into_iter().map(|p| {
+        let (peer, allowed) = (p.peer.id, p.peer.allow_clipboard);
+        let shared = !c.clipboard_off.contains(&peer);
+        SwitchRow {
+            title: tr!("Share with {name}", name = p.peer.name),
+            detail: match (allowed, shared) {
+                (false, _) => tr!("Not allowed on this {kind}", kind),
+                (true, true) => tr!("Shared as the permission allows").into(),
+                (true, false) => tr!("Paused while {name} is active", name),
             },
-            devices: devices.collect(),
-            items: c.items.iter().map(item_row).collect(),
-            clipboard: clipboard.collect(),
-            actions: (c.actions.iter().enumerate())
-                .map(|(i, a)| action_row(&id, i + 1, a, &snapshot.desktop))
-                .collect(),
-            programs: launch_programs(&c.actions),
-            quiet: quiet_row(&id, c.quiet, &snapshot.desktop, os),
+            on: allowed && shared,
+            locked: !allowed,
+            command: Command::ContextClipboard {
+                id: id.clone(),
+                peer,
+                share: !shared,
+            },
         }
     });
-    cards.collect()
+    let active = snapshot.contexts.iter().find(|c| c.active);
+    ContextCard {
+        id: id.clone(),
+        name: name.clone(),
+        active: c.active,
+        state: match (active, &c.plan) {
+            (None, _) => tr!("Preview only · no context is active").into(),
+            (Some(active), _) if !c.active => {
+                tr!("Preview only · {name} is still active", name = active.name)
+            }
+            _ if c.matches => tr!("The saved setup matches this {kind}", kind),
+            (_, Some(plan)) => trn!(
+                "1 setting differs on this {kind}",
+                "{n} settings differ on this {kind}",
+                n = plan.differences.len(),
+                kind
+            ),
+            (_, None) => tr!("Active, changed since").into(),
+        },
+        switch_label: match c.active {
+            true => tr!("Reapply {name}", name),
+            false => tr!("Switch to {name}", name),
+        },
+        update_note: update_note(snapshot, c, os),
+        devices: devices.collect(),
+        items: c.items.iter().map(item_row).collect(),
+        clipboard: clipboard.collect(),
+        actions: (c.actions.iter().enumerate())
+            .map(|(i, a)| action_row(&id, i + 1, a, &snapshot.desktop))
+            .collect(),
+        programs: launch_programs(&c.actions),
+        quiet: quiet_row(&id, c.quiet, &snapshot.desktop, os),
+    }
+}
+
+fn update_note(snapshot: &Snapshot, c: &ContextInfo, os: &str) -> String {
+    let (kind, context) = (device_kind(os), &c.name);
+    let online = |d: &&DeviceId| {
+        let mut peers = snapshot.peers.iter();
+        peers.any(|p| p.peer.id == **d && p.session.is_some())
+    };
+    let (asked, offline): (Vec<_>, Vec<_>) = c.devices.iter().partition(online);
+    let names = |devices: Vec<&DeviceId>| {
+        let names: Vec<String> = devices.iter().map(|d| peer_name(snapshot, d)).collect();
+        i18n::list(&names)
+    };
+    let mut parts = vec![match asked.is_empty() {
+        true => tr!(
+            "Replaces this {kind}'s part of {context} with the setup it has now.",
+            kind,
+            context
+        ),
+        false => tr!(
+            "Replaces this {kind}'s part of {context} with the setup it has now, and asks {names} \
+             to do the same.",
+            kind,
+            context,
+            names = names(asked)
+        ),
+    }];
+    if !offline.is_empty() {
+        parts.push(trn!(
+            "{names} is offline and keeps its part.",
+            "{names} are offline and keep their parts.",
+            n = offline.len(),
+            names = names(offline)
+        ));
+    }
+    parts.push(tr!("Actions, the clipboard and notifications stay as they are.").into());
+    parts.join(" ")
+}
+
+/// Something that switching to a context changes on this device.
+pub struct ChangeRow {
+    pub of: Difference,
+    pub title: String,
+    /// What is now and what the context has, where the title does not say it.
+    pub detail: String,
+    /// "Keep 35% in Work": saves the volume of now in the context instead.
+    pub keep: Option<(String, Command)>,
+}
+
+/// What a context asks for that does not show or play here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingRow {
+    pub title: String,
+    pub why: String,
+}
+
+/// What switching to a context does on this device.
+pub struct ContextPreview {
+    /// The snapshot with the placements and pictures of the context, for the
+    /// drawing of the monitors.
+    pub desk: Snapshot,
+    pub changes: Vec<ChangeRow>,
+    pub missing: Vec<MissingRow>,
+}
+
+/// `None` from a service that does not say what would change.
+pub fn context_preview(snapshot: &Snapshot, c: &ContextInfo, os: &str) -> Option<ContextPreview> {
+    let plan = c.plan.as_ref()?;
+    let away = |view: &Difference| match view {
+        // A row of its own says it.
+        Difference::View {
+            monitor,
+            to: Some(_),
+            ..
+        } => place_number(snapshot, monitor).is_none(),
+        _ => false,
+    };
+    let differences = plan.differences.iter().filter(|d| !away(d));
+    Some(ContextPreview {
+        desk: planned(snapshot, plan),
+        changes: differences
+            .map(|d| change_row(snapshot, c, *d, os))
+            .collect(),
+        missing: missing_rows(snapshot, c, plan),
+    })
+}
+
+/// The number of the local monitor at that place, whatever its scale is now.
+fn place_number(snapshot: &Snapshot, monitor: &ScreenInfo) -> Option<usize> {
+    let mut screens = snapshot.local_screens.iter();
+    Some(screens.position(|s| s.same_place(monitor))? + 1)
+}
+
+fn planned(snapshot: &Snapshot, plan: &ContextPlan) -> Snapshot {
+    let mut desk = snapshot.clone();
+    for p in &mut desk.peers {
+        let placed = plan.placements.iter().find(|to| to.id == p.peer.id);
+        p.placement = placed.map(|to| to.side);
+    }
+    let shown = plan.views.iter().filter_map(|v| {
+        let n = place_number(snapshot, &v.monitor)?;
+        Some(DisplayInfo {
+            role: DisplayRole::Viewer,
+            peer: v.peer,
+            target: v.target,
+            screen: Some(snapshot.local_screens[n - 1]),
+            state: String::new(),
+            config: None,
+            stats: Vec::new(),
+        })
+    });
+    desk.displays = shown.collect();
+    desk
+}
+
+fn missing_rows(snapshot: &Snapshot, c: &ContextInfo, plan: &ContextPlan) -> Vec<MissingRow> {
+    let stopped = |item: &ContextItem| {
+        let row = item_row(item);
+        row.state.filter(|_| !row.running)
+    };
+    // The items name a monitor by its place; the plan has the same displays in
+    // the same order.
+    let displays = c.items.iter().filter(|i| i.kind == ItemKind::Display);
+    let mut rows = Vec::new();
+    for (view, item) in plan.views.iter().zip(displays) {
+        let name = peer_name(snapshot, &view.peer);
+        let (title, why) = match (place_number(snapshot, &view.monitor), stopped(item)) {
+            (None, _) => (
+                tr!("{name} on a monitor that is not connected", name),
+                tr!(
+                    "A monitor of {size}. {name} shows there once it is connected again.",
+                    size = size_label(view.monitor.width, view.monitor.height),
+                    name
+                ),
+            ),
+            (Some(n), Some(why)) => (tr!("{name} on monitor {n}", name, n), why),
+            (Some(_), None) => continue,
+        };
+        rows.push(MissingRow { title, why });
+    }
+    let sounds = c.items.iter().filter(|i| i.kind == ItemKind::Sound);
+    rows.extend(sounds.filter_map(|item| {
+        Some(MissingRow {
+            title: item_row(item).text,
+            why: stopped(item)?,
+        })
+    }));
+    rows
+}
+
+fn change_row(snapshot: &Snapshot, c: &ContextInfo, of: Difference, os: &str) -> ChangeRow {
+    let (kind, context) = (device_kind(os), &c.name);
+    let comma = tr!("list|, ");
+    let now = |what: &str| i18n::labeled(tr!("Now"), what);
+    let mut keep = None;
+    let (title, detail) = match of {
+        Difference::Place { peer, from, to } => {
+            let name = peer_name(snapshot, &peer);
+            let title = match to {
+                Some(Side::Left) => tr!("Place {name} on the left", name),
+                Some(Side::Right) => tr!("Place {name} on the right", name),
+                Some(Side::Above) => tr!("Place {name} above", name),
+                Some(Side::Below) => tr!("Place {name} below", name),
+                None => tr!("Stop crossing to {name} at an edge", name),
+            };
+            (title, now(from.map_or(tr!("Nowhere"), side_title)))
+        }
+        Difference::KeyMap { peer, from, to } => {
+            let name = peer_name(snapshot, &peer);
+            let title = match (from, to) {
+                (true, true) => tr!("Use another key map for {name}", name),
+                (_, true) => tr!("Use a key map for {name}", name),
+                (_, false) => tr!("Use no key map for {name}", name),
+            };
+            (title, String::new())
+        }
+        Difference::View { monitor, from, to } => {
+            let what = |s: &Shown| shown_words(snapshot, &s.peer, &s.target);
+            let named = |s: &Shown| [peer_name(snapshot, &s.peer), what(s)].join(comma);
+            match (to, place_number(snapshot, &monitor)) {
+                (Some(to), n) => {
+                    let mut detail = vec![capitalized(&what(&to))];
+                    detail.extend(from.map(|from| now(&named(&from))));
+                    let (name, n) = (peer_name(snapshot, &to.peer), n.unwrap_or_default());
+                    (
+                        tr!("Show {name} on monitor {n}", name, n),
+                        detail.join(" · "),
+                    )
+                }
+                (None, n) => {
+                    let peer = from.map(|f| f.peer);
+                    let name = peer.map_or_else(String::new, |id| peer_name(snapshot, &id));
+                    match n {
+                        Some(n) => (
+                            tr!("Stop showing {name} on monitor {n}", name, n),
+                            tr!("This {kind} uses it again", kind),
+                        ),
+                        None => (
+                            tr!(
+                                "Stop showing {name} on a monitor that is not connected",
+                                name
+                            ),
+                            size_label(monitor.width, monitor.height),
+                        ),
+                    }
+                }
+            }
+        }
+        Difference::Sound {
+            peer,
+            source,
+            from,
+            to,
+        } => {
+            let name = peer_name(snapshot, &peer);
+            match (from, to) {
+                (Some(from), Some(to)) => {
+                    let place = from.to != to.to;
+                    if c.active && !place && from.volume != to.volume {
+                        let label = tr!("Keep {n}% in {context}", n = from.volume, context);
+                        let keep_volume = Command::ContextKeep {
+                            id: c.id.clone(),
+                            keep: KeepVolume {
+                                peer,
+                                source,
+                                to: to.to,
+                                saved: to.volume,
+                                now: from.volume,
+                            },
+                        };
+                        keep = Some((label, keep_volume));
+                    }
+                    let saved = i18n::labeled(context, &playing_words(&to, place));
+                    (
+                        sound_title(&name, source),
+                        [now(&playing_words(&from, place)), saved].join(" · "),
+                    )
+                }
+                (None, Some(to)) => (
+                    match source {
+                        AudioSource::System => tr!("Play {name}'s sound", name),
+                        AudioSource::Microphone => tr!("Play {name}'s microphone", name),
+                    },
+                    playing_words(&to, true),
+                ),
+                (from, None) => (
+                    match source {
+                        AudioSource::System => tr!("Stop {name}'s sound", name),
+                        AudioSource::Microphone => tr!("Stop {name}'s microphone", name),
+                    },
+                    from.map_or_else(String::new, |from| now(&playing_words(&from, true))),
+                ),
+            }
+        }
+        Difference::Clipboard { peer, paused } => {
+            let name = peer_name(snapshot, &peer);
+            match paused {
+                true => (
+                    tr!("Pause the clipboard with {name}", name),
+                    tr!("Paused while {name} is active", name = context),
+                ),
+                false => (
+                    tr!("Share the clipboard with {name} again", name),
+                    tr!("Both devices must still allow it").into(),
+                ),
+            }
+        }
+        Difference::Quiet { on: true } => (
+            tr!("Hold this {kind}'s notifications", kind),
+            reason(&snapshot.desktop.quiet).unwrap_or_else(|| {
+                tr!(
+                    "While {context} is active and another device controls this {kind}",
+                    context,
+                    kind
+                )
+            }),
+        ),
+        Difference::Quiet { on: false } => (
+            tr!("Stop holding this {kind}'s notifications", kind),
+            String::new(),
+        ),
+    };
+    ChangeRow {
+        of,
+        title,
+        detail,
+        keep,
+    }
+}
+
+/// "Speakers, 35% volume, Muted", with where it plays only if `place`.
+fn playing_words(p: &Playing, place: bool) -> String {
+    let mut words = Vec::new();
+    if place {
+        words.push(destination_title(p.to).to_string());
+    }
+    words.push(tr!("{n}% volume", n = p.volume));
+    if p.muted {
+        words.push(tr!("Muted").into());
+    }
+    words.join(tr!("list|, "))
+}
+
+/// What a switch runs on this device after the setup, in order and in
+/// sentences, then why this device cannot run some of it.
+pub fn actions_in_words(snapshot: &Snapshot, c: &ContextInfo) -> (String, Vec<String>) {
+    let program = |path: &str| {
+        let stem = Path::new(path).file_stem();
+        stem.map_or_else(|| path.into(), |s| s.to_string_lossy().into_owned())
+    };
+    let sentence = |action: &Action| match action {
+        Action::Launch { program: path, .. } => {
+            tr!(
+                "Open {program} unless it runs already.",
+                program = program(path)
+            )
+        }
+        Action::Place {
+            program: path,
+            monitor,
+            area,
+        } => {
+            let program = program(path);
+            match (place_number(snapshot, monitor), area) {
+                (None, _) => tr!(
+                    "Move the windows of {program} to a monitor that is not connected.",
+                    program
+                ),
+                (Some(n), Area::Full) => {
+                    tr!("Move the windows of {program} to monitor {n}.", program, n)
+                }
+                (Some(n), Area::Left) => tr!(
+                    "Move the windows of {program} to the left half of monitor {n}.",
+                    program,
+                    n
+                ),
+                (Some(n), Area::Right) => tr!(
+                    "Move the windows of {program} to the right half of monitor {n}.",
+                    program,
+                    n
+                ),
+            }
+        }
+        Action::MonitorInput { .. } => reason(&Some(action.to_string())).unwrap_or_default(),
+    };
+    let words: Vec<String> = c.actions.iter().map(sentence).collect();
+    let mut cannot: Vec<String> = Vec::new();
+    for action in &c.actions {
+        if let Some(why) = why_not(action, &snapshot.desktop)
+            && !cannot.contains(&why)
+        {
+            cannot.push(why);
+        }
+    }
+    (words.join(" "), cannot)
 }
 
 fn item_row(item: &ContextItem) -> ItemRow {
@@ -1471,18 +1899,22 @@ pub struct ActionRow {
     pub remove: Command,
 }
 
-fn action_row(id: &str, number: usize, action: &Action, can: &DesktopAbilities) -> ActionRow {
-    let cannot = match ItemKind::from(action) {
+/// Why this device cannot run an action, if it cannot.
+fn why_not(action: &Action, can: &DesktopAbilities) -> Option<String> {
+    reason(match ItemKind::from(action) {
         ItemKind::Launch => &can.launch,
         ItemKind::Place => &can.place,
         _ => &can.monitors,
-    };
+    })
+}
+
+fn action_row(id: &str, number: usize, action: &Action, can: &DesktopAbilities) -> ActionRow {
     ActionRow {
         text: format!(
             "{number}. {}",
             capitalized(&i18n::service(&action.to_string()))
         ),
-        cannot: reason(cannot),
+        cannot: why_not(action, can),
         remove: Command::ContextRemoveAction {
             id: id.to_string(),
             number,
@@ -1815,12 +2247,26 @@ pub struct ReportRow {
     pub warn: bool,
     /// Each item that failed, with its error.
     pub failures: Vec<String>,
+    /// How to prepare a device that has no part of the context.
+    pub hint: Option<String>,
 }
 
-/// The last context operation started on this device: a title ("Last
-/// switch: Work") and a row per device, this device first.
-pub fn context_report(snapshot: &Snapshot, os: &str) -> Option<(String, Vec<ReportRow>)> {
+/// The last context operation started on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastResult {
+    /// "Last switch: Work".
+    pub title: String,
+    /// What this device did, and on which others it was not or only partly done.
+    pub headline: String,
+    /// A device did not do all of it.
+    pub warn: bool,
+    /// A row per device, this device first.
+    pub rows: Vec<ReportRow>,
+}
+
+pub fn context_report(snapshot: &Snapshot, os: &str) -> Option<LastResult> {
     let report = snapshot.context_report.as_ref()?;
+    let kind = device_kind(os);
     let name = &report.name;
     let title = match report.op {
         ContextAction::Save => tr!("Last save: {name}", name),
@@ -1831,7 +2277,7 @@ pub fn context_report(snapshot: &Snapshot, os: &str) -> Option<(String, Vec<Repo
     };
     let rows = report.devices.iter().enumerate().map(|(i, d)| {
         let who = match i {
-            0 => tr!("This {kind}", kind = device_kind(os)),
+            0 => tr!("This {kind}", kind),
             _ => d.name.clone(),
         };
         let mut failures = Vec::new();
@@ -1854,9 +2300,49 @@ pub fn context_report(snapshot: &Snapshot, os: &str) -> Option<(String, Vec<Repo
             summary: capitalized(&summary),
             warn,
             failures,
+            hint: (d.outcome == DeviceOutcome::Unknown).then(|| {
+                tr!(
+                    "To include it, set it up, then open More here and use \u{201c}Update from current \
+                     setup\u{201d}. That saves this {kind} again too.",
+                    kind
+                )
+            }),
         }
     });
-    Some((title, rows.collect()))
+    let rows: Vec<ReportRow> = rows.collect();
+    Some(LastResult {
+        headline: report_headline(report, &title, os),
+        title,
+        warn: rows.iter().any(|r| r.warn || !r.failures.is_empty()),
+        rows,
+    })
+}
+
+fn report_headline(report: &ContextReport, title: &str, os: &str) -> String {
+    let kind = device_kind(os);
+    // How many items were done and how many failed; `None`: it did nothing.
+    let done = |d: &DeviceReport| match &d.outcome {
+        DeviceOutcome::Done { items } => Some(context::counts(items)),
+        _ => None,
+    };
+    let here = report.devices.first().and_then(done);
+    let mut parts = vec![match (report.op, here) {
+        (ContextAction::Save | ContextAction::Update, _) => tr!("Saved on this {kind}", kind),
+        (ContextAction::Rename, _) => tr!("Renamed on this {kind}", kind),
+        (ContextAction::Delete, _) => title.to_string(),
+        (ContextAction::Switch, Some((_, 0))) => tr!("Applied on this {kind}", kind),
+        (ContextAction::Switch, Some((0, _)) | None) => tr!("Not applied on this {kind}", kind),
+        (ContextAction::Switch, _) => tr!("Partly applied on this {kind}", kind),
+    }];
+    let names = |wanted: &dyn Fn(&DeviceReport) -> bool| {
+        let others = report.devices.iter().skip(1).filter(|d| wanted(d));
+        let names: Vec<String> = others.map(|d| d.name.clone()).collect();
+        (!names.is_empty()).then(|| i18n::list(&names))
+    };
+    let partly = names(&|d| done(d).is_some_and(|(_, failed)| failed > 0));
+    parts.extend(partly.map(|names| tr!("Not all of it on {names}", names)));
+    parts.extend(names(&|d| done(d).is_none()).map(|names| tr!("Not on {names}", names)));
+    parts.join(" · ")
 }
 
 /// A switch counts its changes; other operations say what they did.
@@ -3014,12 +3500,20 @@ pub fn crossing_caption(snapshot: &Snapshot, os: &str) -> String {
             })
         })
         .collect();
-    match ways.is_empty() {
-        true => tr!(
+    let kind = device_kind(os);
+    let shows = |d: &DisplayInfo| {
+        d.role == DisplayRole::Viewer && d.screen.is_some_and(|m| screens.contains(&m))
+    };
+    match (ways.is_empty(), snapshot.displays.iter().any(shows)) {
+        (true, false) => tr!(
             "No device sits beside this {kind}: the pointer stays here.",
-            kind = device_kind(os)
+            kind
         ),
-        false => ways.join(" "),
+        (true, true) => tr!(
+            "No device sits beside this {kind}: the pointer reaches one only in its picture.",
+            kind
+        ),
+        (false, _) => ways.join(" "),
     }
 }
 
@@ -5218,6 +5712,19 @@ pub(crate) mod tests {
             saved_at: 0,
             actions: Vec::new(),
             quiet: false,
+            plan: None,
+        }
+    }
+
+    /// The same with a plan that changes nothing.
+    pub(crate) fn previewed(name: &str) -> ContextInfo {
+        ContextInfo {
+            plan: Some(ContextPlan {
+                placements: Vec::new(),
+                views: Vec::new(),
+                differences: Vec::new(),
+            }),
+            ..context(CTX, name, &[])
         }
     }
 
@@ -5258,19 +5765,40 @@ pub(crate) mod tests {
         s
     }
 
-    /// The Contexts page: the active context first with its state, its
-    /// devices connected or offline, each item with the live state of its
-    /// stream, a clipboard switch per paired device that the permission can
-    /// lock, and the lines behind them.
+    /// The Contexts page: the contexts as saved, the active one shown until
+    /// another is chosen, its devices connected or offline, each item with the
+    /// live state of its stream, a clipboard switch per paired device that the
+    /// permission can lock, and the lines behind them.
     #[test]
-    fn context_cards_put_the_active_first_with_live_states_and_clipboard() {
+    fn a_context_card_has_live_states_and_clipboard_switches() {
+        let mut s = with_contexts();
+        let labels: Vec<String> = (context_choices(&s).into_iter())
+            .map(|(_, label)| label)
+            .collect();
+        assert_eq!(labels, ["Gaming", "Work · Active"]);
+        let shown = |s: &Snapshot, chosen| chosen_context(s, chosen).map(|c| c.name.clone());
+        assert_eq!(shown(&s, None).as_deref(), Some("Work"));
+        assert_eq!(shown(&s, Some(CTX2)).as_deref(), Some("Gaming"));
+        assert_eq!(shown(&s, Some("gone")).as_deref(), Some("Work"));
+        s.contexts[1].active = false;
+        assert_eq!(shown(&s, None).as_deref(), Some("Gaming"));
+        let gaming = context_card(&s, &s.contexts[0], "windows");
+        assert_eq!(gaming.state, "Preview only · no context is active");
+
         let s = with_contexts();
-        let cards = context_cards(&s, "windows");
-        let names: Vec<&str> = cards.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["Work", "Gaming"]);
-        let work = &cards[0];
-        assert_eq!(work.state, Some("Active, changed since"));
-        assert_eq!(cards[1].state, None);
+        let gaming = context_card(&s, &s.contexts[0], "windows");
+        assert_eq!(gaming.state, "Preview only · Work is still active");
+        assert_eq!(gaming.switch_label, "Switch to Gaming");
+        let work = &context_card(&s, &s.contexts[1], "windows");
+        // From a service that does not say what differs.
+        assert_eq!(work.state, "Active, changed since");
+        assert_eq!(work.switch_label, "Reapply Work");
+        assert_eq!(
+            work.update_note,
+            "Replaces this PC's part of Work with the setup it has now, and asks MacBook Pro to do \
+             the same. Linux workstation is offline and keeps its part. Actions, the clipboard and \
+             notifications stay as they are."
+        );
         let devices: Vec<(&str, bool)> = (work.devices.iter())
             .map(|d| (d.name.as_str(), d.connected))
             .collect();
@@ -5320,7 +5848,7 @@ pub(crate) mod tests {
         display.state = Some("running".into());
         display.text =
             "screen 2560x1440 at 2560,0 shows a new 2560x1440 display of Who plays on".into();
-        let row = &context_cards(&showing, "windows")[0].items[1];
+        let row = &context_card(&showing, &showing.contexts[1], "windows").items[1];
         assert_eq!((row.state.as_deref(), row.running), (Some("Showing"), true));
 
         // The permission row of the Devices page.
@@ -5336,6 +5864,154 @@ pub(crate) mod tests {
              MacBook Pro, and runs the actions this PC saved in them"
         );
         assert_eq!(contexts.toggle(mac).line(), format!("allow {mac} contexts"));
+    }
+
+    /// Before a switch the page says what it changes, from what to what, with
+    /// monitors by number, and draws the desk as it would be. Only a volume of
+    /// the active context, played at the same place, can be kept.
+    #[test]
+    fn a_preview_says_what_a_switch_changes_and_keeps_only_a_volume() {
+        use wsf_core::kvm::{Placement, ViewAssignment};
+        let mac = DeviceId([MAC; 32]);
+        let mut s = with_contexts();
+        assert!(context_preview(&s, &s.contexts[1], "windows").is_none());
+        let playing = |volume, to| {
+            Some(Playing {
+                to,
+                volume,
+                muted: false,
+            })
+        };
+        let louder = |to| Difference::Sound {
+            peer: mac,
+            source: AudioSource::System,
+            from: playing(35, Destination::Speakers),
+            to: playing(60, to),
+        };
+        let away = ScreenInfo {
+            x: -1920,
+            width: 1920,
+            height: 1080,
+            ..screen(0)
+        };
+        let target = virtual_display(mac, screen(0)).target;
+        let view = |monitor| ViewAssignment {
+            slot: 0,
+            peer: mac,
+            monitor,
+            target,
+        };
+        let shown = Some(Shown { peer: mac, target });
+        let plan = ContextPlan {
+            placements: vec![Placement {
+                id: mac,
+                side: Side::Right,
+            }],
+            // The first at another scale than now.
+            views: vec![
+                view(ScreenInfo {
+                    scale_milli: 1500,
+                    ..screen(2560)
+                }),
+                view(away),
+            ],
+            differences: vec![
+                Difference::Place {
+                    peer: mac,
+                    from: None,
+                    to: Some(Side::Right),
+                },
+                Difference::View {
+                    monitor: screen(0),
+                    from: shown,
+                    to: None,
+                },
+                Difference::View {
+                    monitor: away,
+                    from: None,
+                    to: shown,
+                },
+                louder(Destination::Speakers),
+                Difference::Clipboard {
+                    peer: mac,
+                    paused: true,
+                },
+            ],
+        };
+        s.contexts[1].plan = Some(plan.clone());
+        let work = &s.contexts[1];
+        let card = context_card(&s, work, "windows");
+        assert_eq!(card.state, "5 settings differ on this PC");
+        let preview = context_preview(&s, work, "windows").unwrap();
+        let rows: Vec<(&str, &str)> = (preview.changes.iter())
+            .map(|r| (r.title.as_str(), r.detail.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Place MacBook Pro on the right", "Now: Nowhere"),
+                (
+                    "Stop showing MacBook Pro on monitor 1",
+                    "This PC uses it again"
+                ),
+                ("MacBook Pro's sound", "Now: 35% volume · Work: 60% volume"),
+                (
+                    "Pause the clipboard with MacBook Pro",
+                    "Paused while Work is active"
+                ),
+            ]
+        );
+        let (label, keep) = preview.changes[2].keep.as_ref().unwrap();
+        assert_eq!(label, "Keep 35% in Work");
+        assert_eq!(
+            keep.line(),
+            format!("context {CTX} keep {mac} audio speakers 60 35")
+        );
+        assert!(preview.changes.iter().filter(|r| r.keep.is_some()).count() == 1);
+        // What was asked for and refused, and what cannot show here now.
+        let missing: Vec<(&str, &str)> = (preview.missing.iter())
+            .map(|r| (r.title.as_str(), r.why.as_str()))
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                ("MacBook Pro on monitor 2", "Refused: not allowed"),
+                (
+                    "MacBook Pro on a monitor that is not connected",
+                    "A monitor of 1920×1080. MacBook Pro shows there once it is connected again."
+                ),
+            ]
+        );
+        let drawn = canvas(&preview.desk, 800., 200.);
+        assert_eq!(drawn.peers[0].side, Side::Right);
+        let shows: Vec<bool> = drawn.monitors.iter().map(|m| m.shows.is_some()).collect();
+        assert_eq!(shows, [false, true]);
+        assert_eq!(
+            crossing_caption(&preview.desk, "windows"),
+            "Move past the right edge of monitor 2 to reach MacBook Pro."
+        );
+
+        // The same difference in a context that is not active, and at another place.
+        let mut gaming = s.contexts[0].clone();
+        gaming.plan = Some(plan.clone());
+        let preview = context_preview(&s, &gaming, "windows").unwrap();
+        assert!(preview.changes.iter().all(|r| r.keep.is_none()));
+        let mut moved = work.clone();
+        moved.plan.as_mut().unwrap().differences = vec![louder(Destination::VirtualMicrophone)];
+        let row = &context_preview(&s, &moved, "windows").unwrap().changes[0];
+        assert!(row.keep.is_none());
+        assert_eq!(
+            row.detail,
+            "Now: Speakers, 35% volume · Work: Virtual microphone, 60% volume"
+        );
+
+        // Only a picture: the pointer still gets there.
+        moved.plan.as_mut().unwrap().placements.clear();
+        let preview = context_preview(&s, &moved, "windows").unwrap();
+        assert_eq!(
+            crossing_caption(&preview.desk, "windows"),
+            "No device sits beside this PC: the pointer reaches one only in its picture."
+        );
     }
 
     /// The last operation: a row per device, this one first, with what
@@ -5384,8 +6060,14 @@ pub(crate) mod tests {
             ],
         };
         s.context_report = Some(report.clone());
-        let (title, rows) = context_report(&s, "windows").unwrap();
-        assert_eq!(title, "Last switch: Work");
+        let last = context_report(&s, "windows").unwrap();
+        assert_eq!(last.title, "Last switch: Work");
+        assert_eq!(
+            last.headline,
+            "Applied on this PC · Not all of it on MacBook Pro · Not on Linux workstation"
+        );
+        assert!(last.warn);
+        let rows = last.rows;
         let lines: Vec<String> = (rows.iter())
             .map(|r| format!("{}: {}", r.who, r.summary))
             .collect();
@@ -5402,6 +6084,15 @@ pub(crate) mod tests {
             ["Its sound plays on the speakers: not paired with this device"]
         );
         assert!(!rows[1].warn && rows[2].warn);
+        assert!(rows.iter().all(|r| r.hint.is_none()));
+
+        // A device without a part of it is told how to get one.
+        report.devices[2].outcome = DeviceOutcome::Unknown;
+        s.context_report = Some(report.clone());
+        let rows = context_report(&s, "windows").unwrap().rows;
+        assert_eq!(rows[2].summary, "Does not have this context");
+        let hint = rows[2].hint.as_deref().unwrap();
+        assert!(hint.contains("Update from current setup"), "{hint}");
 
         // A delete that a device keeps says so as a failure.
         report.op = ContextAction::Delete;
@@ -5416,7 +6107,7 @@ pub(crate) mod tests {
             )],
         };
         s.context_report = Some(report);
-        let (title, rows) = context_report(&s, "macos").unwrap();
+        let LastResult { title, rows, .. } = context_report(&s, "macos").unwrap();
         assert_eq!(title, "Last delete: Work");
         assert_eq!(
             (rows[0].who.as_str(), rows[0].summary.as_str()),
@@ -5497,7 +6188,7 @@ pub(crate) mod tests {
             monitors: None,
             quiet: None,
         };
-        let work = &context_cards(&s, "linux")[0];
+        let work = &context_card(&s, &s.contexts[1], "linux");
         let texts: Vec<&str> = work.actions.iter().map(|a| a.text.as_str()).collect();
         assert_eq!(texts[0], format!("1. Open \"{app}\""));
         assert!(texts[1].starts_with("2. Place \"C:"), "{}", texts[1]);
@@ -5511,6 +6202,42 @@ pub(crate) mod tests {
             format!("context {CTX} remove 3")
         );
         assert_eq!(work.programs, [app]);
+
+        // The preview has them also when no setting differs, without paths.
+        let mut same = s.contexts[1].clone();
+        same.matches = true;
+        same.plan = Some(ContextPlan {
+            placements: Vec::new(),
+            views: Vec::new(),
+            differences: Vec::new(),
+        });
+        same.actions[0] = Action::Launch {
+            program: "/opt/Editor".into(),
+            args: Vec::new(),
+        };
+        same.actions[1] = Action::Place {
+            program: "/opt/Editor".into(),
+            monitor: screen(2560),
+            area: Area::Left,
+        };
+        same.actions.truncate(2);
+        let card = context_card(&s, &same, "linux");
+        assert_eq!(card.state, "The saved setup matches this PC");
+        assert!(
+            context_preview(&s, &same, "linux")
+                .unwrap()
+                .changes
+                .is_empty()
+        );
+        assert_eq!(
+            actions_in_words(&s, &same),
+            (
+                "Open Editor unless it runs already. Move the windows of Editor to the left half \
+                 of monitor 2."
+                    .to_string(),
+                vec!["Linux desktops give no app a way.".to_string()]
+            )
+        );
         assert!(!work.quiet.locked && !work.quiet.on);
         assert_eq!(
             work.quiet.title,
@@ -5521,7 +6248,7 @@ pub(crate) mod tests {
         // Windows cannot hold notifications: locked, with why.
         s.desktop.quiet = Some("Windows has no public interface".into());
         s.contexts[1].quiet = true;
-        let quiet = &context_cards(&s, "windows")[0].quiet;
+        let quiet = &context_card(&s, &s.contexts[1], "windows").quiet;
         assert!(quiet.on && quiet.locked);
         assert_eq!(quiet.detail, "Windows has no public interface.");
         assert_eq!(quiet.command.line(), format!("context {CTX} quiet off"));
@@ -5708,6 +6435,15 @@ pub(crate) mod tests {
             muted: false,
             to: Destination::Speakers,
             stats: vec!["received 10".into()],
+        }
+    }
+
+    /// The sound of a device that plays here at 70%.
+    pub(crate) fn playing(peer: DeviceId) -> AudioInfo {
+        AudioInfo {
+            peer,
+            volume: 70,
+            ..listener(0, AudioSource::System, "running")
         }
     }
 
@@ -7692,6 +8428,28 @@ pub(crate) mod tests {
             .into();
         s.key_storage = "a file in the home (the default keyring is not saved to disk)".into();
         s.desktop.place = Some("this device cannot place windows".into());
+        let volume = |volume| {
+            Some(Playing {
+                to: Destination::Speakers,
+                volume,
+                muted: false,
+            })
+        };
+        s.contexts[1].plan = Some(ContextPlan {
+            placements: Vec::new(),
+            views: vec![wsf_core::kvm::ViewAssignment {
+                slot: 0,
+                peer: mac,
+                monitor: screens[1],
+                target: DisplayTarget::Screen(screens[0]),
+            }],
+            differences: vec![Difference::Sound {
+                peer: mac,
+                source: AudioSource::System,
+                from: volume(35),
+                to: volume(60),
+            }],
+        });
         s.contexts[1].actions = vec![
             Action::Launch {
                 program: "/bin/a".into(),
@@ -7779,13 +8537,19 @@ pub(crate) mod tests {
         all.extend(
             of!(sound_rows(s), r => r.on, r.locked, r.running, r.echo, &r.stats, r.toggle()),
         );
-        for c in context_cards(s, os) {
+        for info in &s.contexts {
+            let c = context_card(s, info, os);
+            let preview = context_preview(s, info, os).into_iter();
+            for p in preview {
+                all.extend(of!(p.changes, r => r.of, r.keep.map(|(_, line)| line)));
+                all.push(p.missing.len().to_string());
+            }
             all.extend(of!(&c.items, i => i.running, i.state.is_some()));
             all.extend(of!(&c.clipboard, r => r.on, r.locked, &r.command));
             all.extend(of!(&c.actions, a => a.cannot.is_some(), &a.remove));
-            all.extend(of!([&c], c => &c.id, c.active, c.state.is_some(), c.quiet.locked));
+            all.extend(of!([&c], c => &c.id, c.active, c.quiet.locked));
         }
-        let report = context_report(s, os).map(|(_, rows)| rows);
+        let report = context_report(s, os).map(|last| last.rows);
         all.extend(of!(report.unwrap(), r => r.warn, r.failures.len()));
         let displays = shown_here(s).into_iter().chain(viewed_by_peers(s, os));
         all.extend(of!(displays, d => d.running, d.stop, d.revoke));

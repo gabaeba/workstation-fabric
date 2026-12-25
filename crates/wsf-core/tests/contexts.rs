@@ -13,14 +13,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use support::*;
+use wsf_core::audio::{AudioSource, Destination};
 use wsf_core::clip::Clip;
 use wsf_core::context::{
     Action, Context, ContextAction, ContextId, ContextReport, ContextStore, DeviceOutcome,
-    ItemKind, ItemReport,
+    Difference, ItemKind, ItemReport, KeepVolume,
 };
 use wsf_core::desktop::{Area, Desktop, DesktopAbilities, Launched, Monitor, Placed};
 use wsf_core::keymap::KeyMap;
-use wsf_core::kvm::{Placement, Setup, Side, ViewAssignment};
+use wsf_core::kvm::{AudioListen, Placement, Setup, Side, ViewAssignment};
 use wsf_core::protocol::{
     ContextOp, ContextReject, ContextReply, ContextRequest, ScreenInfo, StreamOpen, read_frame,
     write_frame,
@@ -352,10 +353,156 @@ async fn a_view_the_source_refuses_shows_as_refused_in_the_context() {
     );
     let items = a.contexts().contexts.remove(0).items;
     assert_eq!(items[0].state, None, "a placement has no live state");
+    // It was asked for, so a switch would not change it.
+    assert!(a.contexts().contexts[0].plan.differences.is_empty());
     let kinds: Vec<ItemKind> = items.iter().map(|i| i.kind).collect();
     assert_eq!(kinds, [ItemKind::Placement, ItemKind::Display]);
     assert_eq!(peers_file(&a_home), a_peers);
     assert_eq!(peers_file(&b_home), b_peers);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// The sound of `peer` on the speakers.
+fn heard(peer: DeviceId, volume: u8) -> AudioListen {
+    AudioListen {
+        peer,
+        source: AudioSource::System,
+        volume,
+        muted: false,
+        to: Destination::Speakers,
+    }
+}
+
+fn write_layout(home: &Path, setup: &Setup) {
+    let file = serde_json::to_vec(setup).unwrap();
+    std::fs::write(home.join("layout.json"), file).unwrap();
+}
+
+/// Looking at a context must touch nothing, and what it announces must be what
+/// the switch then does, with the actions also where no setting differs.
+#[tokio::test]
+async fn a_preview_changes_nothing_and_announces_what_a_switch_does() {
+    let ((home, _), (_, mac)) = homes("ctx-preview");
+    let (work, gaming) = (ContextId([20; 16]), ContextId([21; 16]));
+    let now = Setup {
+        listens: vec![heard(mac, 35)],
+        ..placed(mac, Side::Left)
+    };
+    write_layout(&home, &now);
+    let working = with_actions(
+        context(work, "Work", &[], now),
+        vec![place("editor", Area::Left)],
+        false,
+    );
+    let mut playing = with_actions(
+        context(gaming, "Gaming", &[], Setup::default()),
+        vec![launch("game")],
+        true,
+    );
+    playing.clipboard_off = vec![mac];
+    write_contexts(&home, &[working, playing], Some(work));
+    let fake = FakeDesktop::default();
+    let mut cfg = config(home.clone(), localhost(), "ctx-a");
+    desktop(&fake)(&mut cfg);
+    let a = Node::start(cfg).await.unwrap();
+    let files = || ["layout.json", "contexts.json"].map(|f| std::fs::read(home.join(f)).unwrap());
+    let before = files();
+
+    let status = a.contexts().contexts;
+    assert!(status[0].matches && status[0].plan.differences.is_empty());
+    assert_eq!(status[0].context.actions.len(), 1, "it runs again");
+    let [placed, sound, clipboard, quiet] = &status[1].plan.differences[..] else {
+        panic!("{:?}", status[1].plan);
+    };
+    let (from, to) = (Some(Side::Left), None);
+    let peer = mac;
+    assert_eq!(*placed, Difference::Place { peer, from, to });
+    assert!(
+        matches!(sound, Difference::Sound { from: Some(p), to: None, .. } if p.volume == 35),
+        "{sound:?}"
+    );
+    let paused = true;
+    assert_eq!(*clipboard, Difference::Clipboard { peer, paused });
+    assert_eq!(*quiet, Difference::Quiet { on: true });
+    assert_eq!(files(), before);
+    assert!(fake.calls().is_empty());
+
+    no_errors(outcome(&a.switch_context(gaming).await.unwrap(), a.id()));
+    let status = a.contexts().contexts;
+    assert!(status[1].active && status[1].plan.differences.is_empty());
+    assert_eq!(status[0].plan.differences.len(), 4, "the way back");
+    assert_eq!(fake.calls(), ["launch game --new"]);
+    a.shutdown().await;
+}
+
+/// Keeping one volume must not become a save of everything, here or on the
+/// peer, and must never write over something it was not chosen for.
+#[tokio::test]
+async fn a_kept_volume_is_the_only_thing_saved() {
+    let ((a_home, _), (b_home, b_id)) = homes("ctx-keep");
+    let (work, other) = (ContextId([22; 16]), ContextId([23; 16]));
+    let saved = Setup {
+        listens: vec![heard(b_id, 60)],
+        ..placed(b_id, Side::Left)
+    };
+    // By hand since: another side and another volume.
+    let now = Setup {
+        listens: vec![heard(b_id, 35)],
+        ..placed(b_id, Side::Right)
+    };
+    write_layout(&a_home, &now);
+    let parts = [("Work", work), ("Other", other)];
+    let parts = parts.map(|(name, id)| context(id, name, &[b_id], saved.clone()));
+    write_contexts(&a_home, &parts, Some(work));
+    let (a, b) = connect(&a_home, &b_home, |_| {}, |_| {}).await;
+    allow_contexts(&b, a.id());
+    let stored = || ContextStore::load(&a_home, a.id()).unwrap().list().to_vec();
+
+    let keep = KeepVolume {
+        peer: b_id,
+        source: AudioSource::System,
+        to: Destination::Speakers,
+        saved: 60,
+        now: 35,
+    };
+    let stale = [
+        KeepVolume { saved: 50, ..keep },
+        KeepVolume { now: 40, ..keep },
+        KeepVolume {
+            to: Destination::VirtualMicrophone,
+            ..keep
+        },
+        KeepVolume {
+            source: AudioSource::Microphone,
+            ..keep
+        },
+        KeepVolume {
+            peer: a.id(),
+            ..keep
+        },
+    ];
+    for stale in stale {
+        let error = a.keep_volume(work, stale).await.unwrap_err().to_string();
+        assert!(error.contains("nothing was saved"), "{error}");
+    }
+    let error = a.keep_volume(other, keep).await.unwrap_err().to_string();
+    assert!(error.contains("Other is not active"), "{error}");
+    assert_eq!(stored(), parts);
+
+    a.keep_volume(work, keep).await.unwrap();
+    let mut wanted = parts.clone();
+    wanted[0].setup.listens[0].volume = 35;
+    assert_eq!(stored(), wanted, "also not the time it was saved");
+    let status = a.contexts();
+    let differences = &status.contexts[0].plan.differences;
+    assert!(
+        matches!(differences[..], [Difference::Place { .. }]),
+        "{differences:?}"
+    );
+    assert_eq!(status.report, None);
+    assert_eq!(placement(&a, b_id), Some(Side::Right));
+    assert!(b.contexts().contexts.is_empty(), "b was not asked");
     a.shutdown().await;
     b.shutdown().await;
 }

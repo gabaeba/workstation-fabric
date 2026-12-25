@@ -2,20 +2,30 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, Context, Div, SharedString, Window, div, prelude::*};
-use wsf_core::control::Snapshot;
+use gpui::{AnyElement, Context, Div, FontWeight, Role, SharedString, Window, div, prelude::*};
+use wsf_core::audio::AudioSource;
+use wsf_core::context::Difference;
+use wsf_core::control::{ContextInfo, PeerInfo, Snapshot};
 use wsf_core::desktop::Area;
+use wsf_core::kvm::Side;
 
 use super::icons::Icon;
-use super::kit::{COLUMN, Kind, Tone, Ui, eid, px};
-use super::shell::{Choice, connected_word, device_icon};
+use super::kit::{Kind, Tone, Type, Ui, eid, px};
+use super::shell::{connected_word, device_icon};
 use super::{ActionChooser, EditFor, MainWindow, NameEdit, Page};
 use crate::model::{self, Command, NameFor};
 use crate::{i18n, tr};
 
+/// The most contexts that stand beside each other; more become a list.
+const BESIDE: usize = 5;
+/// The least and the most height of the drawing of the monitors, and what it
+/// gets more for devices above or below them.
+const HEIGHT: (f32, f32) = (150., 230.);
+const TALLER: f32 = 90.;
+
 impl MainWindow {
-    /// The saved setups, the active one first, each with what the last switch
-    /// to it did (D61).
+    /// The saved setups to choose from, and what switching to the chosen one
+    /// does on this device (D61, D92).
     pub(super) fn contexts(
         &mut self,
         ui: &Ui,
@@ -26,9 +36,13 @@ impl MainWindow {
         let Some(s) = store.snapshot.clone() else {
             return self.waiting(ui, Page::Contexts, cx);
         };
-        let live = store.live().is_some();
         let busy = model::context_busy(&s, store.context_sent.as_ref());
-        let can_send = live && !s.context_busy;
+        // Why nothing can be sent now.
+        let off = match store.live() {
+            None => Some(tr!("The background service is not connected")),
+            Some(s) if s.context_busy => Some(tr!("Another change of a context is on its way")),
+            Some(_) => None,
+        };
         let os = std::env::consts::OS;
         let kind = model::device_kind(os);
 
@@ -38,17 +52,12 @@ impl MainWindow {
             tr!("Save current setup"),
             Kind::Normal,
         );
-        let save = match can_send {
-            false => ui.off(save, tr!("Another change of a context is on its way")),
-            true => {
+        let save = match off {
+            Some(why) => ui.off(save, why),
+            None => {
                 save.on_click(cx.listener(|this, _, _, cx| this.open_name(NameFor::Save, "", cx)))
             }
         };
-        let detail = tr!(
-            "Saved setups of this {kind} and the devices they name. Switching applies each \
-             device's own part.",
-            kind
-        );
         let saving = matches!(
             self.name.as_ref(),
             Some(n) if n.name_for == EditFor::Line(NameFor::Save)
@@ -64,204 +73,321 @@ impl MainWindow {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(self.name_row(ui, "context-save", tr!("Save"), can_send, window, cx))
+                .child(self.name_row(ui, "context-save", tr!("Save"), off.is_none(), window, cx))
                 .child(ui.muted("context-save-note", note))
         });
         let busy = busy.map(|text| ui.banner("context-busy", text, None, false));
 
         // The last operation is shown with its context, or alone if that is gone.
+        let chosen = model::chosen_context(&s, self.context.as_deref());
         let reported = s.context_report.as_ref().map(|r| r.id.to_string());
-        let mut report = model::context_report(&s, os);
-        let mut cards = Vec::new();
-        for card in model::context_cards(&s, os) {
-            let last = match reported.as_ref() == Some(&card.id) {
-                true => report.take(),
-                false => None,
-            };
-            let open = self
-                .unfolded
-                .contains(format!("context-{}", card.id).as_str());
-            let rows = 1 + 6 * usize::from(open) + last.as_ref().map_or(0, |(_, r)| r.len());
-            let card = self.context_card(ui, card, last, &s, can_send, live, window, cx);
-            cards.push((rows, card));
-        }
-        let report = report.map(|(title, rows)| {
-            div()
-                .child(ui.section("report-label", title))
-                .child(ui.group().children(report_rows(ui, rows)))
-        });
-        let none = cards.is_empty().then(|| {
-            ui.card().p(px(20.)).child(ui.text(
+        let there = |id: &String| s.contexts.iter().any(|c| c.id == *id);
+        let gone = reported.as_ref().is_some_and(|id| !there(id));
+        let last = model::context_report(&s, os)
+            .filter(|_| gone || chosen.is_some_and(|c| Some(&c.id) == reported.as_ref()));
+        let (alone, last) = if gone { (last, None) } else { (None, last) };
+        let alone = alone.map(|last| result(ui, &last.title, &last).mt(px(18.)));
+        let page = match chosen {
+            Some(c) => div()
+                .child(self.context_choice(ui, &s, &c.id, cx))
+                .child(self.context_card(ui, c, last, &s, off, window, cx)),
+            None => ui.card().p(px(20.)).child(ui.text(
                 "contexts-none",
                 tr!(
                     "No contexts yet. \u{201c}Save current setup\u{201d} keeps what this {kind} \
                      shows and plays and where its devices sit, to switch back to later.",
                     kind
                 ),
-            ))
-        });
+            )),
+        };
         div()
-            .child(ui.header(tr!("Contexts"), Some(detail), [save.into_any_element()]))
+            .child(ui.header(tr!("Contexts"), None, [save.into_any_element()]))
             .children(save_row)
             .children(busy)
-            .children(none)
-            .child(ui.flow(COLUMN, cards))
-            .children(report)
+            .child(page)
+            .children(alone)
             .into_any_element()
     }
 
-    /// One context: its state, its buttons, what the last switch did on each
-    /// device, and folded under it everything it sets.
+    /// The contexts beside each other, or as a list of many or long names, and
+    /// whose part of them this is. Choosing one only shows it.
+    fn context_choice(&self, ui: &Ui, s: &Snapshot, chosen: &str, cx: &Context<Self>) -> Div {
+        let choices = model::context_choices(s);
+        let here = format!(
+            "{} · {}",
+            s.device.name,
+            model::platform_label(&s.device.platform)
+        );
+        let wide = |c: char| if c < '\u{1100}' { 7.6 } else { 14. };
+        let width = |text: &str| text.chars().map(wide).sum::<f32>() + 28.;
+        let beside: f32 = choices.iter().map(|(_, label)| width(label)).sum();
+        let list = choices.len() > BESIDE || beside > ui.text_room();
+        // A list fills the page, in as many columns as fit.
+        let columns = ui.columns(230.) as f32;
+        let column = (ui.page_width() - 8. - 4. * (columns - 1.)) / columns;
+        let choices = choices.into_iter().map(|(id, label)| {
+            let on = id == chosen;
+            ui.segment(eid(format!("context-choice-{id}")), label, on)
+                .debug_selector(|| format!("context-choice-{id}"))
+                .when(list, |d| d.w(px(column.floor())).justify_start())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context = Some(id.clone());
+                    this.close_context_parts();
+                    cx.notify();
+                }))
+        });
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .mb(px(12.))
+            .child(
+                ui.segments("context-choice", tr!("Contexts"))
+                    .when(list, |d| d.w_full())
+                    .children(choices),
+            )
+            .child(ui.muted("context-here", here))
+    }
+
+    /// Closes what is open about a context: it belongs to the one before.
+    pub(super) fn close_context_parts(&mut self) {
+        self.context_more = None;
+        self.confirm_delete = None;
+        self.action_chooser = None;
+        self.name = None;
+    }
+
+    /// The chosen context: the button that switches, what the last operation
+    /// did, the monitors as it leaves them, what changes and runs here, whom it
+    /// asks, and folded under it everything it holds.
     #[allow(clippy::too_many_arguments)]
     fn context_card(
         &self,
         ui: &Ui,
-        c: model::ContextCard,
-        last: Option<(String, Vec<model::ReportRow>)>,
+        info: &ContextInfo,
+        last: Option<model::LastResult>,
         s: &Snapshot,
-        can_send: bool,
-        live: bool,
+        off: Option<&'static str>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let t = ui.t;
-        let kind = model::device_kind(std::env::consts::OS);
-        // By its ID: the order changes while a menu is open.
+        let os = std::env::consts::OS;
+        let live = self.store.read(cx).live().is_some();
+        let c = model::context_card(s, info, os);
+        let preview = model::context_preview(s, info, os);
+        // By its ID: another one has buttons of its own.
         let key = format!("context-{}", c.id);
-        let id = c.id.clone();
-        let failed = (last.iter().flat_map(|(_, rows)| rows)).any(|r| !r.failures.is_empty());
 
-        let devices: Vec<String> = (c.devices.iter())
-            .map(|d| match d.connected {
-                true => d.name.clone(),
-                false => tr!("{name} (offline)", name = d.name),
-            })
-            .collect();
-        let devices = match devices.is_empty() {
-            true => tr!("This {kind} only", kind),
-            false => tr!("With {names}", names = devices.join(tr!("list|, "))),
+        let style = match c.active {
+            true => Kind::Normal,
+            false => Kind::Primary,
         };
-        let (detail, tone) = match c.state {
-            Some(state) if failed => (
-                format!("{state} · {}", tr!("Some changes were not applied")),
-                Tone::Warn,
-            ),
-            Some(state) => (format!("{state} · {devices}"), Tone::Muted),
-            None => (devices, Tone::Muted),
-        };
-
-        let (switch, update) = (c.switch(), c.update());
-        let (label, style) = match c.active {
-            true => (tr!("Reapply"), Kind::Normal),
-            false => (tr!("Switch"), Kind::Primary),
-        };
+        let switch = c.switch();
         let button = ui
-            .button(eid(format!("{key}-switch")), label, style)
-            .aria_label(i18n::labeled(label, &c.name));
-        let busy = tr!("Another change of a context is on its way");
-        let button = match can_send {
-            false => ui.off(button, busy),
-            true => {
+            .button(eid(format!("{key}-switch")), c.switch_label.clone(), style)
+            .debug_selector(|| "context-switch".into());
+        let button = match off {
+            Some(why) => ui.off(button, why),
+            None => {
                 button.on_click(cx.listener(move |this, _, _, cx| this.send(switch.clone(), cx)))
             }
         };
-        let more = ui.icon_button(
-            eid(format!("{key}-more")),
-            Icon::More,
-            tr!("More for {name}", name = c.name),
-        );
-        let more = match can_send {
-            false => ui.off(more, busy).into_any_element(),
-            true => {
-                let (rename, name, delete) = (id.clone(), c.name.clone(), id.clone());
-                let choices = vec![
-                    Choice::new(
-                        tr!("Update from current setup"),
-                        move |this: &mut Self, _, cx| this.send(update.clone(), cx),
-                    ),
-                    Choice::new(tr!("Rename"), move |this: &mut Self, _, cx| {
-                        this.open_name(NameFor::Rename(rename.clone()), &name, cx)
-                    }),
-                    Choice::new(tr!("Delete"), move |this: &mut Self, _, cx| {
-                        this.confirm_delete = Some(delete.clone());
-                        this.name = None;
-                        cx.notify();
-                    })
-                    .danger(),
-                ];
-                self.menu_named(ui, format!("{key}-more").into(), more, true, choices, cx)
-                    .into_any_element()
-            }
-        };
+        let open = self.context_more.as_ref() == Some(&c.id);
+        let id = c.id.clone();
+        let more = ui
+            .icon_button(
+                eid(format!("{key}-more")),
+                Icon::More,
+                tr!("More for {name}", name = c.name),
+            )
+            .debug_selector(|| "context-more".into())
+            .aria_expanded(open)
+            .track_focus(&self.more_focus.clone().tab_stop(!ui.modal))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.close_context_parts();
+                this.context_more = (!open).then(|| id.clone());
+                cx.notify();
+            }));
         let top = ui
             .item(true)
             .child(ui.tile(Icon::Layers, c.active))
-            .child(ui.words(&key, c.name.clone(), detail, tone))
-            .child(button)
-            .child(more);
+            .child(ui.words(&key, c.name.clone(), c.state.clone(), Tone::Muted))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .max_w_full()
+                    .gap(px(4.))
+                    .child(button.flex_shrink_1().min_w(px(0.)))
+                    .child(more),
+            );
+        let more = open.then(|| self.context_more_panel(ui, &key, &c, off, window, cx));
+        let last = last.map(|last| result(ui, &last.headline, &last).mb(px(14.)));
 
-        let renaming = matches!(
-            self.name.as_ref(),
-            Some(NameEdit { name_for: EditFor::Line(NameFor::Rename(r)), .. }) if *r == c.id
+        let drawing = preview.as_ref().map(|p| match s.local_screens.is_empty() {
+            true => ui.muted(
+                "no-monitors",
+                tr!(
+                    "This {kind} reported no monitors.",
+                    kind = model::device_kind(os)
+                ),
+            ),
+            false => {
+                let width = ui.page_width() - 2. * ui.group_pad() - 2.;
+                let height = (width / 5.2)
+                    .min(ui.window.height * 0.3)
+                    .clamp(HEIGHT.0, HEIGHT.1);
+                let stacked = |p: &PeerInfo| matches!(p.placement, Some(Side::Above | Side::Below));
+                let height = match p.desk.peers.iter().any(stacked) {
+                    true => height + TALLER,
+                    false => height,
+                };
+                self.drawing(ui, &p.desk, width, height)
+            }
+        });
+        let mut rows: Vec<Div> = Vec::new();
+        let row = |first: bool, icon: Icon, live: bool, id: &str, title, detail, tone| {
+            ui.item(first).child(ui.tile(icon, live)).child(ui.words(
+                &format!("{key}-{id}"),
+                title,
+                detail,
+                tone,
+            ))
+        };
+        for (i, change) in preview.iter().flat_map(|p| &p.changes).enumerate() {
+            let icon = match change.of {
+                Difference::Place { .. } => Icon::Arrangement,
+                Difference::KeyMap { .. } => Icon::Keyboard,
+                Difference::View { .. } => Icon::Display,
+                Difference::Sound { to: None, .. } => Icon::Muted,
+                Difference::Sound {
+                    source: AudioSource::Microphone,
+                    ..
+                } => Icon::Microphone,
+                Difference::Sound { .. } => Icon::Volume,
+                Difference::Clipboard { .. } => Icon::Clipboard,
+                Difference::Quiet { .. } => Icon::Moon,
+            };
+            let keep = change.keep.clone().map(|(label, command)| {
+                let waits = self.store.read(cx).is_waiting(&command);
+                let keep = ui
+                    .button(eid(format!("{key}-keep-{i}")), label, Kind::Link)
+                    .debug_selector(|| "context-keep".into())
+                    .aria_description(tr!("Saves this volume here and changes nothing else"));
+                match (live, waits) {
+                    (false, _) => ui.off(keep, tr!("The background service is not connected")),
+                    (_, true) => ui.off(keep, i18n::text(super::devices::WAITING)),
+                    _ => keep.on_click(
+                        cx.listener(move |this, _, _, cx| this.send(command.clone(), cx)),
+                    ),
+                }
+            });
+            let (title, detail) = (change.title.clone(), change.detail.clone());
+            let id = format!("change-{i}");
+            rows.push(
+                row(rows.is_empty(), icon, true, &id, title, detail, Tone::Muted).children(keep),
+            );
+        }
+        for (i, missing) in preview.iter().flat_map(|p| &p.missing).enumerate() {
+            let (title, why) = (missing.title.clone(), missing.why.clone());
+            let id = format!("missing-{i}");
+            rows.push(row(
+                rows.is_empty(),
+                Icon::Warning,
+                false,
+                &id,
+                title,
+                why,
+                Tone::Warn,
+            ));
+        }
+        let label = match (&preview, c.active) {
+            (None, _) => tr!("On this {kind}", kind = model::device_kind(os)),
+            (Some(_), true) => tr!("Compared with {name}", name = c.name),
+            (Some(_), false) => tr!("What will change here").into(),
+        };
+        // An older service says only what the context holds.
+        let items = preview.is_none().then(|| self.context_items(ui, &key, &c));
+        let nothing = (preview.is_some() && !c.active && rows.is_empty()).then(|| {
+            ui.muted(eid(format!("{key}-nothing")), tr!("Nothing to change"))
+                .pb(px(8.))
+        });
+        if !info.actions.is_empty() {
+            let (words, cannot) = model::actions_in_words(s, info);
+            let title = match c.active {
+                true => tr!("Actions will run again"),
+                false => tr!("After the layout changes"),
+            };
+            let cannot = cannot.into_iter().enumerate().map(|(i, why)| {
+                ui.muted(eid(format!("{key}-runs-cannot-{i}")), why)
+                    .w_full()
+                    // Under the words, not under the tile.
+                    .pl(px(48.))
+                    .text_color(t.warn)
+            });
+            let title = title.to_string();
+            let run = row(
+                rows.is_empty(),
+                Icon::Sliders,
+                false,
+                "runs",
+                title,
+                words,
+                Tone::Muted,
+            );
+            rows.push(run.children(cannot));
+        }
+        for (i, d) in c.devices.iter().enumerate() {
+            let (name, part) = (d.name.clone(), d.part.clone());
+            let id = format!("asked-{i}");
+            let member = row(
+                rows.is_empty(),
+                device_icon(&d.name),
+                false,
+                &id,
+                name,
+                part,
+                Tone::Muted,
+            );
+            let state = ui.muted(
+                eid(format!("{key}-asked-{i}-state")),
+                connected_word(d.connected),
+            );
+            rows.push(
+                member.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(ui.dot(d.connected))
+                        .child(state),
+                ),
+            );
+        }
+        let label = (items.is_some() || nothing.is_some() || !rows.is_empty())
+            .then(|| ui.label(eid(format!("{key}-changes")), label));
+        let (head, open) = self.fold(
+            ui,
+            format!("context-{}", c.id),
+            tr!("Saved settings and actions"),
+            cx,
         );
-        let rename = renaming.then(|| {
-            let field = format!("{key}-rename-field");
-            self.name_row(ui, &field, tr!("Rename"), can_send, window, cx)
-                .pb(px(14.))
-        });
-        let confirm = (self.confirm_delete.as_ref() == Some(&c.id)).then(|| {
-            let delete = c.delete();
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(10.))
-                .pb(px(14.))
-                .child(ui.text(
-                    eid(format!("{key}-delete-question")),
-                    tr!("Delete {name} on every device?", name = c.name),
-                ))
-                .child(
-                    ui.button(
-                        eid(format!("{key}-delete-confirm")),
-                        tr!("Delete"),
-                        Kind::Danger,
-                    )
-                    .when(can_send, |b| {
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.confirm_delete = None;
-                            this.send(delete.clone(), cx);
-                        }))
-                    }),
-                )
-                .child(
-                    ui.button(
-                        eid(format!("{key}-delete-cancel")),
-                        tr!("Cancel"),
-                        Kind::Normal,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.confirm_delete = None;
-                        cx.notify();
-                    })),
-                )
-        });
-        let last = last.map(|(title, rows)| {
-            div()
-                .border_t_1()
-                .border_color(t.line)
-                .pt(px(12.))
-                .child(ui.cap(&title))
-                .children(report_rows(ui, rows))
-        });
-        let (head, open) = self.fold(ui, format!("context-{id}"), tr!("What it sets"), cx);
-        let details = open.then(|| self.context_details(ui, &key, &c, s, live, window, cx));
+        let listed = preview.is_some();
+        let details = open.then(|| self.context_details(ui, &key, &c, s, live, listed, window, cx));
         ui.group()
-            .when(c.active, |d| d.border_color(t.link))
+            .border_color(t.link)
             .child(top)
-            .children(rename)
-            .children(confirm)
+            .children(more)
             .children(last)
+            .children(drawing)
+            .children(label)
+            .children(items)
+            .children(nothing)
+            .children(rows)
             .child(
                 div()
                     .border_t_1()
@@ -271,25 +397,130 @@ impl MainWindow {
             )
     }
 
-    /// Everything a context sets: its items on this device, the clipboard, the
-    /// devices it names, its actions and the quiet switch.
-    #[allow(clippy::too_many_arguments)]
-    fn context_details(
+    /// What changes the context itself: saving over it, its name, deleting it.
+    fn context_more_panel(
         &self,
         ui: &Ui,
         key: &str,
         c: &model::ContextCard,
-        s: &Snapshot,
-        live: bool,
+        off: Option<&'static str>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let t = ui.t;
-        let kind = model::device_kind(std::env::consts::OS);
-        let row = |i: usize| ui.item(i == 0).py(ui.pad(7.));
-        let items = div()
+        type Act = Box<dyn Fn(&mut MainWindow, &mut Context<MainWindow>)>;
+        let button = |what: &str, label: &str, kind, act: Act| {
+            let button = ui
+                .button(eid(format!("{key}-{what}")), label.to_string(), kind)
+                .debug_selector(|| format!("context-{what}"))
+                .aria_label(i18n::labeled(label, &c.name));
+            match off {
+                Some(why) => ui.off(button, why),
+                None => button.on_click(cx.listener(move |this, _, _, cx| act(this, cx))),
+            }
+        };
+        let update = c.update();
+        let update = button(
+            "update",
+            tr!("Update"),
+            Kind::Normal,
+            Box::new(move |this, cx| this.send(update.clone(), cx)),
+        );
+        let (id, name) = (c.id.clone(), c.name.clone());
+        let rename = button(
+            "rename",
+            tr!("Rename"),
+            Kind::Normal,
+            Box::new(move |this, cx| this.open_name(NameFor::Rename(id.clone()), &name, cx)),
+        );
+        let id = c.id.clone();
+        let delete = button(
+            "delete",
+            tr!("Delete"),
+            Kind::Danger,
+            Box::new(move |this, cx| {
+                this.confirm_delete = Some(id.clone());
+                this.name = None;
+                cx.notify();
+            }),
+        );
+        let close = ui
+            .button(eid(format!("{key}-more-close")), tr!("Close"), Kind::Link)
+            .debug_selector(|| "context-more-close".into())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.close_context_parts();
+                window.focus(&this.more_focus, cx);
+                cx.notify();
+            }));
+        let renaming = matches!(
+            self.name.as_ref(),
+            Some(NameEdit { name_for: EditFor::Line(NameFor::Rename(r)), .. }) if *r == c.id
+        );
+        let field = format!("{key}-rename-field");
+        let renaming =
+            renaming.then(|| self.name_row(ui, &field, tr!("Rename"), off.is_none(), window, cx));
+        let confirm = (self.confirm_delete.as_ref() == Some(&c.id)).then(|| {
+            let delete = c.delete();
+            let yes = button(
+                "delete-confirm",
+                tr!("Delete"),
+                Kind::Danger,
+                Box::new(move |this, cx| {
+                    this.confirm_delete = None;
+                    this.send(delete.clone(), cx);
+                }),
+            );
+            let no = ui
+                .button(
+                    eid(format!("{key}-delete-cancel")),
+                    tr!("Cancel"),
+                    Kind::Normal,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.confirm_delete = None;
+                    window.focus(&this.more_focus, cx);
+                    cx.notify();
+                }));
+            buttons()
+                .child(ui.text(
+                    eid(format!("{key}-delete-question")),
+                    tr!("Delete {name} on every device?", name = c.name),
+                ))
+                .child(yes)
+                .child(no)
+        });
+        let title = tr!("Update from current setup");
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(16.))
+            .py(px(12.))
+            .mb(px(14.))
+            .rounded(ui.radius())
+            .bg(ui.t.accent_soft)
+            .child(
+                div()
+                    .child(ui.heading(eid(format!("{key}-update-title")), title, 3))
+                    .child(ui.text(eid(format!("{key}-update-note")), c.update_note.clone())),
+            )
+            .child(
+                buttons()
+                    .child(update)
+                    .child(rename)
+                    .child(delete)
+                    .child(close),
+            )
+            .children(renaming)
+            .children(confirm)
+    }
+
+    /// What the context sets on this device, item by item, with the live state
+    /// of what shows and plays.
+    fn context_items(&self, ui: &Ui, key: &str, c: &model::ContextCard) -> Div {
+        div()
             .children(c.items.iter().enumerate().map(|(i, item)| {
-                row(i)
+                ui.item(i == 0)
+                    .py(ui.pad(7.))
                     .child(
                         ui.text(eid(format!("{key}-item-{i}")), item.text.clone())
                             .flex_1()
@@ -310,7 +541,36 @@ impl MainWindow {
                     eid(format!("{key}-no-items")),
                     tr!("Nothing: switching to it removes everything set here."),
                 ))
-            });
+            })
+    }
+
+    /// Everything a context holds: with `items` what it sets on this device, the
+    /// clipboard, the devices it names, its actions and the
+    /// quiet switch.
+    #[allow(clippy::too_many_arguments)]
+    fn context_details(
+        &self,
+        ui: &Ui,
+        key: &str,
+        c: &model::ContextCard,
+        s: &Snapshot,
+        live: bool,
+        items: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = ui.t;
+        let kind = model::device_kind(std::env::consts::OS);
+        let row = |i: usize| ui.item(i == 0).py(ui.pad(7.));
+        let label = ui.label(
+            eid(format!("{key}-items-label")),
+            tr!("On this {kind}", kind),
+        );
+        let items = items.then(|| {
+            div()
+                .child(label.mt(px(4.)))
+                .child(self.context_items(ui, key, c))
+        });
         let clipboard = div().children(c.clipboard.iter().enumerate().map(|(i, r)| {
             let off = r.locked || !live;
             let switch = ui
@@ -369,14 +629,7 @@ impl MainWindow {
             });
         div()
             .pb(px(12.))
-            .child(
-                ui.label(
-                    eid(format!("{key}-items-label")),
-                    tr!("On this {kind}", kind),
-                )
-                .mt(px(4.)),
-            )
-            .child(items)
+            .children(items)
             .child(ui.label(
                 eid(format!("{key}-clipboard-label")),
                 tr!("Clipboard while active"),
@@ -875,36 +1128,56 @@ impl MainWindow {
     }
 }
 
-/// What each device did in the last operation, and what failed and why. The
-/// failure stands above the devices that went well.
-fn report_rows(ui: &Ui, mut rows: Vec<model::ReportRow>) -> Vec<Div> {
-    rows.sort_by_key(|r| r.failures.is_empty());
-    let rows = rows.into_iter().enumerate();
-    rows.map(|(i, row)| {
-        let (icon, end, tone) = match (row.warn, row.failures.is_empty()) {
-            (true, _) => (Icon::Warning, tr!("Not applied"), Tone::Warn),
-            (_, false) => (Icon::Warning, tr!("Partly applied"), Tone::Warn),
-            _ => (Icon::Check, tr!("Applied"), Tone::Ok),
-        };
-        let summary = if row.warn { Tone::Warn } else { Tone::Muted };
-        let failures = row.failures.iter().enumerate().map(|(k, failure)| {
-            ui.notice(eid(format!("report-{i}-failed-{k}")), failure.clone())
-                .mb(px(8.))
-        });
-        div()
-            .when(i > 0, |d| d.border_t_1().border_color(ui.t.line))
-            .child(
-                ui.item(true)
-                    .py(ui.pad(9.))
-                    .child(ui.tile(icon, false))
-                    .child(ui.words(&format!("report-{i}"), row.who, row.summary, summary))
-                    .child(
-                        ui.muted(eid(format!("report-{i}-end")), end)
-                            .flex_none()
-                            .text_color(ui.tone(tone)),
-                    ),
-            )
-            .children(failures)
-    })
-    .collect()
+/// Buttons in a row that wraps.
+fn buttons() -> Div {
+    div().flex().flex_wrap().items_center().gap(px(8.))
+}
+
+/// The last operation: what this device did, then a line per device with what
+/// failed and why, and how to prepare one that has no part.
+fn result(ui: &Ui, headline: &str, last: &model::LastResult) -> Div {
+    let t = ui.t;
+    let (ground, ink) = match last.warn {
+        true => (t.warn_soft, t.warn),
+        false => (t.side, t.ok),
+    };
+    let line = |id: String, text: String| {
+        ui.text(eid(id), text)
+            .mt(px(3.))
+            .text_size(ui.size(Type::Small))
+            .text_color(if last.warn { t.warn } else { t.fg })
+    };
+    let rows = last.rows.iter().enumerate().flat_map(|(i, r)| {
+        let failures = r.failures.iter().enumerate();
+        let mut lines = vec![line(
+            format!("report-{i}"),
+            i18n::labeled(&r.who, &r.summary),
+        )];
+        lines.extend(failures.map(|(k, failure)| {
+            line(format!("report-{i}-failed-{k}"), failure.clone()).pl(px(14.))
+        }));
+        lines.extend(
+            r.hint
+                .clone()
+                .map(|hint| line(format!("report-{i}-hint"), hint).pl(px(14.))),
+        );
+        lines
+    });
+    let text: SharedString = headline.to_string().into();
+    div()
+        .px(px(16.))
+        .py(px(12.))
+        .rounded(ui.radius())
+        .bg(ground)
+        .child(
+            div()
+                .id("report")
+                .debug_selector(|| "report".into())
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink)
+                .child(text),
+        )
+        .children(rows)
 }

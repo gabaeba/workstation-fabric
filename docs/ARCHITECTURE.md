@@ -98,7 +98,7 @@ which `block2` does not.
 | `pairing` | Commit-reveal numeric comparison (both roles), SAS derivation |
 | `discovery` | mDNS / DNS-SD advertisement and browsing |
 | `control` | The local control protocol: requests, replies, events and snapshot types (serde), newline-delimited JSON framing with a 1 MiB line cap, the per-connection server loop over any `AsyncRead + AsyncWrite` that calls a `Handler`, the client, `service.json` (`ServiceSettings`) and the Windows pipe name |
-| `context` | Workstation contexts without network I/O: `ContextId`, this device's parts in `contexts.json` (`ContextStore`, with the bounds of a file edited by hand and name lookup), `changes` (the steps from one setup to another), the reports and the plain-word descriptions of their items |
+| `context` | Workstation contexts without network I/O: `ContextId`, this device's parts in `contexts.json` (`ContextStore`, with the bounds of a file edited by hand and name lookup), `changes` (the steps from one setup to another), `Context::plan` (the same as values from and to, one per subject, with the policies), the reports and the plain-word descriptions of their items |
 | `ddc` | DDC/CI and EDID without I/O (D63): the Get VCP, Set VCP and capabilities requests, replies with their checksum, capability fragments, the `vcp(...)` list of a capabilities string, MCCS input names, the EDID base block and the monitor key made from it |
 | `desktop` | The `Desktop` adapter trait for the local actions of contexts and their notification policy (launch, place, monitors, set an input, hold notifications), what an OS can do (`DesktopAbilities`) and the monitor type |
 | `node` | `Node`: endpoint, accept loop, dialing, reconnection, sessions, events; `node/input.rs`: control episodes; `node/display.rs`: display streams and assignments, and cameras; `node/audio.rs`: audio streams, listens, destinations with their mixers and outputs, captures, the echo guard; `node/clipboard.rs`: the shared clipboard and its `Clipboard` adapter trait; `node/history.rs`: the clipboard history; `node/context.rs`: workstation contexts, applying this device's part through the per-item functions, the requests to the devices of a context and the handler of a peer's request; `node/awake.rs`: staying awake together, whether this device is in use, and waking a peer |
@@ -238,8 +238,8 @@ of one peer, whose real adapters `--test-display` keeps;
 `--test-audio` replaces the audio host by the synthetic one, which sends tones
 and only counts what it plays. `contexts` lists the workstation contexts and
 `context save|update|switch|rename|delete|show` works on one, named by ID, ID
-prefix or name; `context <ctx> clipboard <id> on|off` and `context <ctx>
-forget <id>` change this device's part only. Save, update, switch, rename and
+prefix or name; `context <ctx> clipboard <id> on|off`, `context <ctx>
+forget <id>` and `context <ctx> keep <id>` change this device's part only. Save, update, switch, rename and
 delete return at once and run on a task of their own: this device's part
 first, then every device of the context in parallel; the report arrives as
 `contexts` event lines, one per device. On Wayland the injector
@@ -343,8 +343,10 @@ Inside the crate:
   edge of the monitors' bounding box) and the pointer sentences, the display
   rows and the chooser's `view` lines, the preset and key rows of a key map,
   the abilities, the event filter and the text of "Copy report" (local
-  times through `jiff`), the Contexts page (context cards with their items'
-  live states, clipboard switches and devices, the report rows, the line
+  times through `jiff`), the Contexts page (the choice of a context, its card
+  with its items' live states, clipboard switches and devices, the preview of a
+  switch: the snapshot with the context's placements and displays for the
+  drawing, a row per difference and what does not run, the report rows, the line
   shown while an operation waits for devices, the typed name's checks, the
   action rows and what this OS cannot run, the quoted lines of chosen
   programs and monitors, the monitors and their inputs, the quiet switch), and
@@ -393,8 +395,9 @@ Inside the crate:
   page shows it while the snapshot says an operation waits and the report has
   not changed, else a general line, and the operation buttons are off. The
   tray's "Save current setup…" sets a flag in the store that the window takes
-  when it opens or is already open. What a context sets is folded under its
-  card; what the last switch did stands above it. "Open an app…" and "Other app…" ask GPUI's `prompt_for_paths`
+  when it opens or is already open. The Contexts page shows one
+  context, kept by its ID, else the active one; everything it holds is folded
+  under it. "Open an app…" and "Other app…" ask GPUI's `prompt_for_paths`
   for one file (on macOS also a folder, so an app bundle can be chosen;
   on Linux it goes through the portal); the chosen path becomes one quoted
   console line. "Find monitors" sends `monitors`; the store marks it as
