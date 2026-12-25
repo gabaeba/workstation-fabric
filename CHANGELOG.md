@@ -6,121 +6,77 @@ publish a version without a section in this file.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+
+See what a context changes before you switch, pause the edges of the screens, and use an
+older copy on one computer only. Many faults in control, displays, sound, the clipboard and
+pairing are repaired, on each computer that has this version. The protocol is that of
+0.6.0, so the other computers can follow later. What is new was tested with simulated
+devices, not yet between two real computers.
+
 ### Added
 
-- **Contexts** shows what a switch does before you switch: choose a context, and the page
-  draws the monitors as it leaves them and lists what changes on this computer, from what
-  to what, and which programs run then. Nothing changes until you press the button.
-- **Pause outer edges** on the Arrangement page and in the menu of the tray or menu bar icon
-  keeps the pointer here at the edges of the screens. The other computers keep their places,
-  and the pointer still enters a monitor that shows one. **Resume edges** ends it, and so
-  does a restart of the background service. `edges`, `edges pause` and `edges resume` do the
-  same on the command line.
+- **Contexts** shows what a switch does before you switch: the monitors as it leaves them,
+  what changes on this computer and which programs it starts.
+- **Pause outer edges** on the Arrangement page and in the tray keeps the pointer here at
+  the edges of the screens. The other computers keep their places, and the pointer still
+  enters a monitor that shows one. **Resume edges** or a restart of the service ends it.
+- **Copy here** on the Clipboard page puts an older copy on this computer only. **Copy and
+  share**, beside it, names the devices that it goes to.
+- **Save current setup** asks which computers save. At first only this one does.
+- **Keep 35% in Work**, after you changed the volume by hand, saves only the volume in the
+  active context.
 - While another computer gets this one's camera or microphone, the menu of the tray or menu
-  bar icon says so at the top, with the name of that computer, and can revoke the access.
-- **Copy here** on the Clipboard page puts an older copy on this computer only. The arrow
-  beside it names the devices that share the clipboard, and **Copy and share** sends the
-  copy to them. If other devices share by then, nothing is sent until you saw their names.
-- `clipboard copy <n> here` and `clipboard copy <n> to <device>[,<device>...]` do the same
-  on the command line. `clipboard copy <n>` still sends it to every device that shares.
-- **Save current setup** asks who saves. At first only this computer does; select others
-  to have them save and switch their own setups too. A computer whose screen or sound you
-  use here need not be selected. One that refuses or goes offline stays in the context, and
-  **Update** saves its part later.
-- `context save-here <name>` and `context save-with <device>[,<device>...] <name>` do the
-  same on the command line. `context save <name>` still asks every connected device.
-- After you changed the volume by hand, **Keep 35% in Work** saves only that in the active
-  context. Before, updating the context saved the whole setup, on every computer in it.
-- `context <context> keep <device>` does the same on the command line, and
-  `context show` also lists what a switch would change now.
+  bar icon names it and can revoke the access.
+- The command line does the same: `edges pause`, `edges resume`, `clipboard copy <n> here`,
+  `clipboard copy <n> to <device>`, `context save-here <name>`,
+  `context save-with <device> <name>` and `context <context> keep <device>`.
 
 ### Changed
 
 - **Contexts** has one page for the chosen context instead of a card for each. Update,
-  Rename and Delete are under **More**, which says what an update saves and which
-  computers it asks. All settings and actions are under **Saved settings and actions**.
+  Rename and Delete are under **More**.
 - Copying an entry of the Clipboard page again no longer sends it to other computers. What
-  you copy in your apps is shared as before.
-- Saving in the app no longer asks every connected computer.
-- After a save the new context shows, with who saved it. The active context stays.
-- The result of the last switch says on which computers it was not applied, and how to
-  prepare one that has no part of the context. A display or sound that the active context
-  asks for and that does not run has a line of its own with the reason.
+  you copy in your apps is shared as before, and so is what `clipboard copy <n>` copies.
+- Saving a context in the app no longer asks every connected computer. `context save <name>`
+  still does.
+- The result of a switch says on which computers it was not applied, and why a display or
+  sound of the active context does not run.
+- A theme whose text cannot be read is refused when you import or change one.
 
 ### Fixed
 
-- A permission that was withdrawn while the disk could not be written came back with the
-  next start of the service, and withdrawing it again said that all was well. The error now
-  says so, and asking again saves it. A permission that cannot be saved is no longer given.
-- The sentence under the drawing of the monitors no longer says that the pointer stays
-  here when a monitor shows another computer, whose picture it can enter.
-- On a Mac, **Camera** said that it needs OBS Studio until Workstation Fabric was
-  restarted, if the camera extension of OBS was allowed while it ran. It now sees the
-  camera within seconds. Where macOS still hides it, as it may after an update of OBS,
-  the app says to restart it.
-- On a computer too slow for a display's or camera's frames, or too busy, the picture stood
-  still for good. It now shows fewer pictures a second.
-- After a computer stood still for a few seconds, a display that it showed closed with "no
-  more data from the peer", and after half a second control ended with "input timeout",
-  although the other computer had kept sending. Both now go on.
-- A paired computer that sent damaged frame numbers could stop the service's sound, and one
-  that sent a pointer position far outside could end its control or click on the wrong monitor.
-- A sound output that changed its format while it played, as a headset that turns its
-  microphone on, could play a moment of garbled sound.
-- Moving the pointer off another computer and right back onto it could be refused as busy.
-- A file that was cut off because both computers connected at the same moment, and then
-  arrived, was also listed as failed. If the disk was nearly full, it could be refused.
-- After you copied an entry with a file that had changed since again, it could be sent a
-  second time, and **Copy here** could send it to the other computers.
-- An older version that sent an empty clipboard emptied this one's.
-- Interrupting `accept` left the pairing window open, and another try was refused until it
-  closed by itself. A computer with a copy of this one's identity can no longer be paired.
-- After a new identity, switching to a context failed to remove the key maps of the
-  computers that were paired before.
-- A 17th display was shown but gone after a restart of the background service. It is now
-  refused with the reason.
-- **Wake** said that it sent its packet to a computer that no network here reaches. It now
-  says that it is not on a network of this one.
-- Long texts with Windows line ends lost their end when they were copied: on Windows from
-  about half a million characters on, and on Linux also in other forms. What fits into 1 MiB
-  now arrives whole, and what does not is refused with the reason.
-- Pause pressed on the controlling computer switched Num Lock on a controlled Windows PC, and
-  Num Lock did nothing there. Alt+PrintScreen and Ctrl+Break stayed on a controlling Windows
-  PC, and media keys of some keyboards typed letters.
-- A stream could begin with a picture that viewers had to drop, if the encoder wrote only
-  some of its parameter sets into it.
-- On Linux with Wayland, moving the pointer between two monitors that both show the other
-  computer ended control, or left the pointer there beside where it was here.
-- HTML from pages that bring the marks of a copied part themselves was pasted with parts of
-  the page around it.
-- A viewer whose window was minimized could stop, and damaged video of a peer is refused in
-  more cases.
-- A computer that connected while the background service was still starting was missing from
-  its events, its hardware address for **Wake** was not learned, and a dark display stayed dark.
-- Copying the same file or image again showed no notification, not even when it failed.
-- `listen` failed again with the old refusal right after the other computer had allowed it.
-- `accept` ended when an earlier `pair` failed, although its window was still open.
-- `context "input" quiet on` works for a context with the name of a setting, and an empty
-  argument of a program that a context opens is no longer lost.
-- A display lost its **Stop** button and its place in the drawing of the monitors when its
-  monitor became the main one or got another scale.
-- Errors from the start of the app stayed in English in the other languages. So did parts of
-  some errors of the background service, where the identity key is, and what `allow` says when
-  there is no camera or sound to share.
-- A theme whose text cannot be read on the selected entry or on a warning is now refused when
-  you import or change one. A theme that you saved before stays as it is.
-- `wsf update --check --json` printed nothing in a build without updates, or without the
-  system's certificates. It now prints the report with the reason.
-- A display that you opened on a monitor in the moment after you closed the one before could
-  be lost. A computer that was asked for the same display twice at once could stream it twice.
-- A file sent in the moment a connection ended was missing from the transfers until it started.
-- On Windows, switching to a context again failed for a window that does not get as small as
-  half of the screen, and placing a minimized window on a half brought it to the front.
-- On Linux with Wayland, the wheel over the bar of a window with a picture, or a click at the
-  edge of another monitor, could still go to the other computer in the moment after the pointer
-  left the picture.
-- On Linux, `wsf update` could not unpack the release with a `--home` whose first folder has a
-  colon in its name.
+- After a computer stood still for a moment, its displays closed with "no more data from the
+  peer" and control ended with "input timeout".
+- On a computer too slow for a display or camera, the picture stood still for good. It now
+  shows fewer pictures a second.
+- A withdrawn permission that could not be saved came back with the next start, without a
+  word. The error now says so.
+- Damaged data from a paired computer could stop the sound, end control or click on the
+  wrong monitor.
+- A sound output that changed its format, as a headset that turns its microphone on, could
+  play a moment of garbled sound.
+- Moving the pointer off another computer and right back could be refused as busy.
+- Long texts with Windows line ends lost their end when they were copied. Up to 1 MiB now
+  arrives whole, and more is refused with the reason.
+- Text copied from some web pages was pasted with parts of the page around it.
+- Copying the same file or image again showed no notification, and a file that arrived after
+  a reconnect was also listed as failed.
+- Pause switched Num Lock on a controlled Windows PC, and Num Lock did nothing there.
+  Alt+PrintScreen, Ctrl+Break and the media keys of some keyboards did not work from Windows.
+- A display lost its **Stop** button when its monitor became the main one or got another
+  scale. A 17th display is now refused instead of being gone after a restart.
+- **Wake** said that it sent its packet to a computer that no network here reaches.
+- `pair`, `accept` and `listen` could fail or end because of an earlier try, and Ctrl+C on
+  `accept` left the pairing window open.
+- A computer that connected while the service was starting could be missing from the app.
+- On a Mac, **Camera** asked for OBS Studio until a restart, if its extension was allowed
+  while Workstation Fabric ran.
+- On Windows, switching to a context failed for a window that does not get as small as half
+  of the screen, and a minimized window came to the front.
+- On Linux with Wayland, moving between two monitors that show the same computer ended
+  control, and clicks beside a picture could still go to the other computer.
+- Some errors stayed in English in the other languages.
 
 ## [0.6.0] - 2026-12-23
 
