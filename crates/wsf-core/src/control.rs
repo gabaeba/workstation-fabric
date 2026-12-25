@@ -260,6 +260,14 @@ pub struct Snapshot {
     /// a service that predates them.
     #[serde(default)]
     pub context_save_with: bool,
+    /// The outer edges lead to no device until they are resumed (`edges`). `None`
+    /// from a service that predates it.
+    #[serde(default)]
+    pub edges_paused: Option<bool>,
+    /// The desktop here gives the keyboard and mouse away only at an edge or on
+    /// a picture, so `control` does nothing.
+    #[serde(default)]
+    pub starts_at_edges: bool,
     /// What this device can do for the local actions and policies of
     /// contexts.
     #[serde(default)]

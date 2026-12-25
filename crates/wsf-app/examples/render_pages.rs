@@ -264,6 +264,8 @@ mod linux {
             context_report: None,
             context_busy: false,
             context_save_with: true,
+            edges_paused: Some(false),
+            starts_at_edges: false,
             // As on GNOME: no window placement. Monitors found once.
             desktop: DesktopAbilities {
                 launch: None,
@@ -1409,6 +1411,26 @@ estimated: network one way 1.4 ms (half the round trip), capture to presented 12
                     let page = Page::Contexts;
                     render_with(&mut cx, snapshot, page, dark, |_| {}, open, height, &path);
                 }
+            }
+            // The outer edges: leading out, paused, and with a device that only an
+            // edge leads to, also on a desktop that starts control only there.
+            for (name, paused, shown, only) in [
+                ("running", false, true, false),
+                ("paused", true, true, false),
+                ("cut", true, false, false),
+                ("only", false, false, true),
+                ("only-paused", true, false, true),
+            ] {
+                let mut s = fixture(false);
+                s.ownership = OwnershipInfo::Local;
+                s.running.capture = true;
+                s.edges_paused = Some(paused);
+                s.starts_at_edges = only;
+                if !shown {
+                    s.displays.clear();
+                }
+                let path = dir.join(format!("arrangement-{name}-{theme}.png"));
+                render(&mut cx, s, Page::Arrangement, dark, |_| {}, 720., &path);
             }
             // The whole Clipboard page.
             let path = dir.join(format!("clipboard-full-{theme}.png"));

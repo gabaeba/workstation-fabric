@@ -355,6 +355,14 @@ impl FakeCapture {
         self.report(v)
     }
 
+    /// Waits until the node took everything that was reported. For tests on one
+    /// thread, where it has acted on it by then.
+    pub async fn taken(&self) {
+        while self.tx.capacity() < self.tx.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Presses and releases Ctrl+Alt+Shift+F12.
     pub fn hotkey(&mut self) {
         use wsf_core::keymap::{F12, LEFT_ALT, LEFT_CTRL, LEFT_SHIFT};

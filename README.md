@@ -145,6 +145,10 @@ On Linux with Wayland, the desktop asks for permission when you choose the side,
 and control starts only at the edge of the screen or on a picture of the other
 computer, not with the **Control** button.
 
+If the pointer crosses when you do not want it to, choose **Pause outer edges** under
+**Arrangement** or in the tray menu. The other computer keeps its place, and you can still
+move onto a monitor that shows it. **Resume edges** ends the pause.
+
 To take the keyboard and mouse back at any time, press **Ctrl+Alt+Shift+F12**
 (**Control+Option+Shift+F12** on a Mac).
 

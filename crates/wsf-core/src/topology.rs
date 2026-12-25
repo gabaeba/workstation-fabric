@@ -12,6 +12,8 @@
 //!   a virtual cursor in the peer's pointer units, clamped to its screens.
 //! - Crossing is blocked while a mouse button is held (no cross-machine
 //!   drag) and disarmed after control ends until the cursor leaves the edge.
+//! - The edges can be paused ([`KvmController::pause_edges`]): then they lead
+//!   nowhere, and only a picture takes the pointer.
 //!
 //! Through a [`Projection`], a local monitor that shows a peer's screen (D28):
 //!
@@ -123,6 +125,20 @@ enum Mode {
     Controlling(Remote),
 }
 
+/// Whether the outer edges lead to the peers beyond them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edges {
+    Open,
+    Paused,
+    /// Resumed, with the pointer possibly still at an edge that leads out: it
+    /// has to be seen away from all of those first.
+    Resumed,
+    /// The same, after a push at such an edge that was not taken. From a capture
+    /// that sees nothing in between, [`Captured::Elsewhere`] before the next
+    /// push then says that the pointer was away.
+    Refused,
+}
+
 #[derive(Debug)]
 pub struct KvmController {
     local: Vec<ScreenInfo>,
@@ -132,6 +148,7 @@ pub struct KvmController {
     mode: Mode,
     buttons: BTreeSet<Button>,
     armed: bool,
+    edges: Edges,
     /// Where the local cursor was last.
     cursor: Option<(i32, i32)>,
     /// The button pressed last, if input was local then.
@@ -148,6 +165,7 @@ impl Default for KvmController {
             mode: Mode::Local,
             buttons: BTreeSet::new(),
             armed: true,
+            edges: Edges::Open,
             cursor: None,
             pressed: None,
         }
@@ -231,8 +249,25 @@ impl KvmController {
     /// The sides of the local screens beyond which a peer can be controlled now, for a capture
     /// that must say beforehand where it wants to be told.
     pub fn sides(&self) -> Vec<Side> {
+        if self.edges_paused() {
+            return Vec::new();
+        }
         let leads = |p: &&Placement| !self.beside(p.id).is_empty();
         self.layout.iter().filter(leads).map(|p| p.side).collect()
+    }
+
+    /// Makes the outer edges lead nowhere, or to the placed peers again.
+    /// Pictures, the way back from a peer and manual control stay as they are.
+    pub fn pause_edges(&mut self, on: bool) {
+        self.edges = match self.edges {
+            _ if on => Edges::Paused,
+            Edges::Paused => Edges::Resumed,
+            open => open,
+        };
+    }
+
+    pub fn edges_paused(&self) -> bool {
+        self.edges == Edges::Paused
     }
 
     /// Whether a peer is controlled or asked for control.
@@ -310,6 +345,11 @@ impl KvmController {
             Captured::Motion { .. } => Vec::new(),
             Captured::Elsewhere => {
                 self.armed = true;
+                // Not after a resume alone: this comes before every push, also
+                // before one of a pointer that rested at the edge meanwhile.
+                if self.edges == Edges::Refused {
+                    self.edges = Edges::Open;
+                }
                 Vec::new()
             }
             Captured::Hotkey | Captured::Interrupted => {
@@ -333,6 +373,15 @@ impl KvmController {
         if let Some(p) = self.projection_at((x, y)) {
             return Some(Remote::through(p, (x, y)));
         }
+        match self.edges {
+            Edges::Open => self.beyond((x, y)),
+            _ => None,
+        }
+    }
+
+    /// The peer placed beyond the outer edge at `x`, `y`, and where the pointer
+    /// enters it.
+    fn beyond(&self, (x, y): (i32, i32)) -> Option<Remote> {
         Side::ALL.into_iter().find_map(|side| {
             let placement = self.layout.iter().find(|p| p.side == side)?;
             if !outer_edge(&self.local, x, y, side) {
@@ -349,6 +398,13 @@ impl KvmController {
         let Some(at) = nearest(&self.local, x, y) else {
             return Vec::new();
         };
+        let over = self.projection_at(at).is_some();
+        if !over && matches!(self.edges, Edges::Resumed | Edges::Refused) {
+            self.edges = match self.beyond(at) {
+                Some(_) => Edges::Refused,
+                None => Edges::Open,
+            };
+        }
         let crossing = self.crossing(at);
         if !self.armed {
             self.armed = crossing.is_none();
@@ -1498,6 +1554,136 @@ mod tests {
             motion(&mut k, PARK.0 + 1, PARK.1, true),
             vec![Action::Pointer { x: -5118, y: 40 }]
         );
+    }
+
+    #[test]
+    fn paused_edges_lead_nowhere_and_the_way_back_stays() {
+        let mut k = controller(Side::Right);
+        assert_eq!(k.sides(), [Side::Right]);
+        k.pause_edges(true);
+        assert!(k.sides().is_empty());
+        motion(&mut k, 4000, 540, false);
+        assert!(motion(&mut k, 4479, 540, false).is_empty());
+        // Control that starts from a button still ends over the edge.
+        assert_eq!(k.start_manual(PEER), Ok((1920, 1080)));
+        k.accepted(PEER);
+        for _ in 0..2 {
+            motion(&mut k, 960 - 480, 540, true);
+        }
+        assert_eq!(
+            motion(&mut k, 959, 540, true),
+            stop_at((4479, 540), "returned")
+        );
+        motion(&mut k, 4000, 540, false);
+        assert!(motion(&mut k, 4479, 540, false).is_empty(), "still paused");
+        k.pause_edges(false);
+        assert_eq!(k.sides(), [Side::Right]);
+    }
+
+    /// As the hooks and X11 report it: every motion, wherever it is.
+    #[test]
+    fn a_resumed_edge_is_crossed_once_the_pointer_was_away_from_it() {
+        let resumed = || {
+            let mut k = controller(Side::Right);
+            motion(&mut k, 4479, 540, false);
+            k.ended();
+            motion(&mut k, 4000, 540, false);
+            k.pause_edges(true);
+            motion(&mut k, 4479, 540, false);
+            k.pause_edges(false);
+            k
+        };
+        let mut k = resumed();
+        for y in [540, 541, 540] {
+            assert!(motion(&mut k, 4479, y, false).is_empty());
+        }
+        // A button that was held meanwhile makes no difference.
+        click(&mut k, true, false);
+        assert!(motion(&mut k, 4479, 540, false).is_empty());
+        click(&mut k, false, false);
+        assert!(motion(&mut k, 4479, 540, false).is_empty());
+        assert!(motion(&mut k, 4470, 540, false).is_empty());
+        assert_eq!(motion(&mut k, 4479, 540, false).len(), 1);
+
+        let mut k = resumed();
+        assert!(k.on_captured(Captured::Hotkey).is_empty());
+        assert!(motion(&mut k, 4479, 540, false).is_empty());
+        assert!(motion(&mut k, 4470, 540, false).is_empty());
+        assert_eq!(motion(&mut k, 4479, 540, false).len(), 1);
+        k.ended();
+
+        // Resuming edges that lead out already changes nothing.
+        motion(&mut k, 4470, 540, false);
+        k.pause_edges(false);
+        assert_eq!(motion(&mut k, 4479, 540, false).len(), 1);
+    }
+
+    /// A capture on Wayland is told nothing before the pointer is pushed over an
+    /// edge or moves onto a picture.
+    fn push(k: &mut KvmController, x: i32, y: i32) -> Vec<Action> {
+        click(k, false, false);
+        assert!(k.on_captured(Captured::Elsewhere).is_empty());
+        motion(k, x, y, false)
+    }
+
+    #[test]
+    fn the_first_push_after_a_resume_is_not_taken_and_a_picture_is() {
+        let resumed = || {
+            let mut k = projected();
+            k.set_layout(&[Placement {
+                id: PEER,
+                side: Side::Left,
+            }]);
+            k.pause_edges(true);
+            assert!(push(&mut k, 0, 500).is_empty());
+            k.pause_edges(false);
+            k
+        };
+        let mut k = resumed();
+        assert!(push(&mut k, 0, 500).is_empty());
+        assert_eq!(push(&mut k, 0, 500).len(), 1);
+
+        // The hotkey asks for no more than that.
+        let mut k = resumed();
+        k.on_captured(Captured::Hotkey);
+        assert!(push(&mut k, 0, 500).is_empty());
+        assert_eq!(push(&mut k, 0, 500).len(), 1);
+
+        // Into the picture at once, and out of it. The next push over the edge is
+        // still the first one.
+        let mut k = resumed();
+        assert_eq!(push(&mut k, 1920, 500).len(), 1);
+        k.accepted(PEER);
+        let out = motion(&mut k, PARK.0 - 15, PARK.1, true);
+        assert_eq!(out, stop_at((1905, 500), "returned"));
+        assert!(push(&mut k, 0, 500).is_empty());
+        assert_eq!(push(&mut k, 0, 500).len(), 1);
+    }
+
+    /// The peer is shown on the right and placed below, so control through the
+    /// picture can end right at the edge that leads to it.
+    #[test]
+    fn a_pause_that_ends_during_control_does_not_cross_at_its_end() {
+        for resume_first in [true, false] {
+            let mut k = projected();
+            k.set_layout(&[Placement {
+                id: PEER,
+                side: Side::Below,
+            }]);
+            k.pause_edges(true);
+            assert_eq!(motion(&mut k, 1920, 1079, false).len(), 1, "the picture");
+            k.accepted(PEER);
+            if resume_first {
+                k.pause_edges(false);
+            }
+            let out = motion(&mut k, PARK.0 - 15, PARK.1, true);
+            assert_eq!(out, stop_at((1905, 1079), "returned"));
+            assert!(motion(&mut k, 1905, 1079, false).is_empty());
+            k.pause_edges(false);
+            assert!(motion(&mut k, 1904, 1079, false).is_empty());
+            assert!(motion(&mut k, 1904, 1000, false).is_empty());
+            assert_eq!(motion(&mut k, 1904, 1079, false).len(), 1);
+        }
     }
 
     #[test]

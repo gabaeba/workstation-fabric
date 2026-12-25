@@ -697,8 +697,9 @@ impl Store {
                         undo: Some(back),
                         ..Notice::new(false, text)
                     }),
-                    // An error stays until it is dismissed.
-                    (Ok(text), _) if text.trim().is_empty() => {
+                    // An error stays until it is dismissed. What the console says of
+                    // the edges is on the Arrangement page already.
+                    (Ok(text), _) if text.trim().is_empty() || line.starts_with("edges ") => {
                         self.notice.take().filter(|n| n.error)
                     }
                     (Ok(text), _) => Some(Notice::new(false, i18n::service(text.trim()))),
@@ -2337,6 +2338,54 @@ mod tests {
         cx.run_until_parked();
         click(cx, "undo");
         assert_eq!(lines(&sent), [format!("place {id} left")]);
+    }
+
+    /// The button keeps its place in the page while it pauses and resumes, and is
+    /// not there with an older service.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "GPUI records element bounds only in debug builds"
+    )]
+    fn the_outer_edges_are_paused_and_resumed(cx: &mut TestAppContext) {
+        let mut mac = crate::model::tests::online_mac();
+        mac.placement = Some(wsf_core::kvm::Side::Left);
+        let peer = mac.peer.id;
+        let (store, _, sent, cx) = connected(cx, vec![mac], Page::Arrangement);
+        let edit = |cx: &mut VisualTestContext, change: &dyn Fn(&mut Snapshot)| {
+            store.update(cx, |s, cx| {
+                let mut snapshot = s.snapshot.clone().unwrap();
+                change(&mut snapshot);
+                s.apply(FromService::Snapshot(Box::new(snapshot)));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let answer = |cx: &mut VisualTestContext, line: &str| {
+            let (line, result) = (line.to_string(), Ok("as the console says it".into()));
+            store.update(cx, |s, _| {
+                s.apply(FromService::Reply { line, result });
+                assert!(s.notice.is_none(), "the page shows it already");
+            });
+        };
+        click(cx, "edges");
+        // Until the service shows it, it is not known what a click would do.
+        click(cx, "edges");
+        assert_eq!(lines(&sent), ["edges pause"]);
+        answer(cx, "edges pause");
+        edit(cx, &|s| {
+            s.edges_paused = Some(true);
+            s.ownership = wsf_core::control::OwnershipInfo::ControlledBy { peer };
+        });
+        click(cx, "edges");
+        assert_eq!(lines(&sent), ["edges resume"]);
+        answer(cx, "edges resume");
+        // The peer still has control here.
+        edit(cx, &|s| s.edges_paused = Some(false));
+        click(cx, "edges");
+        assert!(lines(&sent).is_empty());
+        edit(cx, &|s| s.edges_paused = None);
+        assert!(cx.debug_bounds("edges").is_none());
     }
 
     /// A theme picked in the window is there after a restart, and a color that

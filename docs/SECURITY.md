@@ -314,7 +314,8 @@ cannot tell a mapped key from a pressed one.
   lock and the keyboard of a window of its own. Nobody is asked and the
   compositor has no way out of its own. The emergency hotkey is looked for before
   anything else is done with a key, and the lease gives the input back when the
-  core stops answering. The strips lie only on edges that lead to a peer.
+  core stops answering. The strips lie only on edges that lead to a peer, and
+  nowhere while the edges are paused (D96).
 - **X11**: any client sees all input (XInput 2 raw events) and can grab it. `wsf`
   watches while capture is on, reports nothing of the keys unless a peer is
   controlled, and grabs only then.

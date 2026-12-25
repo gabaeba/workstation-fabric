@@ -692,6 +692,64 @@ async fn edge_crossing_round_trip() {
     b.shutdown().await;
 }
 
+#[tokio::test]
+async fn paused_edges_start_no_control_until_they_are_resumed() {
+    let (a_home, a_id) = new_home("ctl");
+    let (b_home, b_id) = new_home("rcv");
+    let saved = a_home.join("layout.json");
+    let (b, _) = start_kvm(b_home, "rcv", true, &[a_id], &[]).await;
+    let (a, _) = start_kvm(a_home, "ctl", true, &[b_id], &[b.local_addr()]).await;
+    ready(&a, b_id).await;
+    b.set_allow(a_id, Capability::Control, true).unwrap();
+    a.place(b_id, Some(Side::Right)).unwrap();
+    let layout = std::fs::read(&saved).unwrap();
+    let refused = |node: &Node| node.pause_edges(true).unwrap_err().to_string();
+
+    // Not while control is elsewhere: asked for, had, or given.
+    b.pause_edges(true).unwrap();
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    a.control(b_id).unwrap();
+    let why = refused(&a);
+    assert!(why.contains("while a peer is asked for control"), "{why}");
+    wait_for(&mut ea, "a controlling", is_control_started(b_id)).await;
+    wait_for(&mut eb, "b controlled", is_control_started(a_id)).await;
+    let why = refused(&a);
+    assert!(why.contains("while this device controls a peer"), "{why}");
+    assert!(!a.edges_paused());
+    // Paused already, and resumed whoever has control.
+    b.pause_edges(true).unwrap();
+    b.pause_edges(false).unwrap();
+    assert!(!b.edges_paused());
+    let why = refused(&b);
+    assert!(why.contains("while a peer controls this device"), "{why}");
+    a.stop_control().unwrap();
+    wait_for(&mut ea, "a ended", is_control_ended(b_id)).await;
+    wait_for(&mut eb, "b ended", is_control_ended(a_id)).await;
+
+    let mut capture = FakeCapture::attach(&a);
+    a.pause_edges(true).unwrap();
+    assert!(a.crossings().unwrap().sides.is_empty());
+    capture.motion(1000, 300);
+    capture.motion(1919, 300);
+    capture.taken().await;
+    assert_local(&a);
+    // Resumed with the pointer at the edge: not before it was elsewhere, and
+    // the hotkey is no way around that.
+    a.pause_edges(false).unwrap();
+    assert_eq!(a.crossings().unwrap().sides, [Side::Right]);
+    capture.motion(1919, 301);
+    capture.hotkey();
+    capture.motion(1919, 302);
+    capture.taken().await;
+    assert_local(&a);
+    capture.motion(1000, 300);
+    capture.motion(1919, 300);
+    wait_for(&mut ea, "a controlling", is_control_started(b_id)).await;
+    assert_eq!(std::fs::read(&saved).unwrap(), layout);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
 /// A raw client that `b` lets control it: datagrams from another episode
 /// and stale sequence numbers are dropped; a stream not starting with Open
 /// closes the connection.

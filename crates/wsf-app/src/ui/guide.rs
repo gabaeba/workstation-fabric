@@ -184,7 +184,16 @@ pub static TOPICS: [Topic; 12] = [
                 msg!("The pointer stops at the edge"),
                 msg!(
                     "In Settings, turn on “Control other devices from this keyboard and mouse”. On a \
-                 Mac, see also “A Mac does not react”."
+                 Mac, see also “A Mac does not react”. If Arrangement offers “Resume edges”, click \
+                 it."
+                ),
+            ),
+            (
+                msg!("The pointer crosses when it should not"),
+                msg!(
+                    "Under Arrangement, click “Pause outer edges”. The other computers keep their \
+                 places, and you can still enter their pictures. The pause ends with “Resume edges” \
+                 or when the background service restarts."
                 ),
             ),
             (

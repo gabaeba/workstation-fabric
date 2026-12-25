@@ -1175,6 +1175,16 @@ fn wlroots_sway_gives_its_input_away() {
     user.borrow_mut().push(0.0, 5.0);
     std::thread::sleep(Duration::from_millis(300));
     assert!(events.try_recv().is_err());
+    // Paused edges take the strip away, and resumed ones bring it back.
+    away(false, &[]);
+    std::thread::sleep(Duration::from_millis(700));
+    user.borrow_mut().push(4.0, 0.0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(events.try_recv().is_err());
+    act(InjectEvent::MoveTo { x: 640, y: 305 });
+    away(false, &[Side::Right]);
+    std::thread::sleep(Duration::from_millis(700));
+    act(InjectEvent::MoveTo { x: 1279, y: 305 });
     user.borrow_mut().push(4.0, 0.0);
     await_event(&mut events, "the crossing", moved((1280, 305), false));
     // The peer accepted.

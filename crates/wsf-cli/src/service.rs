@@ -416,6 +416,8 @@ impl Service {
             context_report: contexts.report,
             context_busy: contexts.busy,
             context_save_with: true,
+            edges_paused: Some(node.edges_paused()),
+            starts_at_edges: node.starts_at_edges(),
             desktop: node.desktop(),
             monitors,
             monitors_at,

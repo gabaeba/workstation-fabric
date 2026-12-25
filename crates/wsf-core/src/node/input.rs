@@ -21,6 +21,12 @@ pub(super) type Warp = Box<dyn Fn(i32, i32) + Send + Sync>;
 /// Why the `control` command does nothing on Wayland.
 const EDGES_ONLY: &str = "push the pointer past the edge of the screen toward it instead, or onto its picture. This desktop lets no program take the keyboard and mouse from a button";
 
+/// Why the outer edges cannot be paused now.
+const EDGES_CONTROLLED: &str = "the outer edges cannot be paused while a peer controls this device";
+const EDGES_CONTROLLING: &str =
+    "the outer edges cannot be paused while this device controls a peer";
+const EDGES_ASKED: &str = "the outer edges cannot be paused while a peer is asked for control";
+
 /// Largest scroll step injected per frame, in 1/120 notch units.
 const MAX_SCROLL: i32 = 120 * 100;
 
@@ -102,6 +108,34 @@ impl Node {
     /// [`control`](Node::control) then says so.
     pub fn set_starts_at_edges(&self, only: bool) {
         self.inner.starts_at_edges.store(only, Ordering::Relaxed);
+    }
+
+    pub fn starts_at_edges(&self) -> bool {
+        self.inner.starts_at_edges.load(Ordering::Relaxed)
+    }
+
+    /// Makes the outer edges of the screens lead to no peer, or lets them do so
+    /// again. Placements stay, and so do pictures, which still take the pointer.
+    /// It ends with the node. Edges cannot be paused while control is elsewhere.
+    pub fn pause_edges(&self, on: bool) -> Result<()> {
+        let mut st = self.inner.lock();
+        if on && !st.kvm.edges_paused() {
+            let why = match st.ownership {
+                Ownership::ControlledBy { .. } => Some(EDGES_CONTROLLED),
+                _ if st.kvm.is_away() && st.kvm.controlling().is_none() => Some(EDGES_ASKED),
+                Ownership::Controlling { .. } => Some(EDGES_CONTROLLING),
+                Ownership::Local => None,
+            };
+            if let Some(why) = why {
+                return Err(Error::Control(why.into()));
+            }
+        }
+        st.kvm.pause_edges(on);
+        Ok(())
+    }
+
+    pub fn edges_paused(&self) -> bool {
+        self.inner.lock().kvm.edges_paused()
     }
 
     /// Sets this device's screens (invalid ones are dropped) and announces
@@ -237,7 +271,7 @@ impl Node {
         if !st.sessions.contains_key(&id) {
             return Err(Error::NotConnected(id));
         }
-        if self.inner.starts_at_edges.load(Ordering::Relaxed) {
+        if self.starts_at_edges() {
             return Err(Error::Control(EDGES_ONLY.into()));
         }
         let at = st

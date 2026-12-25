@@ -3520,3 +3520,44 @@ is what this computer plays, not its room.
 
 Rejected: a notification when a stream starts, which comes with every call; a dot of its own,
 which says neither what nor to whom.
+
+## D96. The outer edges can be paused (2026-12-25)
+
+Decided on 2026-12-25. Whoever works near the edge of a screen, or plays there, crosses to
+the other device without wanting to. The only remedy was to place it nowhere.
+
+1. **A pause is not a placement.** "Nowhere" forgets the side, so that it has to be chosen
+   again, makes the active context differ from what it saved, and an update would then save
+   it. The pause leaves `layout.json`, the contexts and the drawing's places alone, and a
+   switch of context changes places without ending it. A preview shows the places.
+2. **It is not saved.** It is for the next hour. An edge that leads nowhere days later looks
+   like a fault, and a restart is what people try then. The page says so where the side is.
+   Capture off (D72) is the lasting switch, and it takes pictures and the hotkey with it.
+3. **Pictures go on taking the pointer** (D28). One moves onto a picture on purpose, and with
+   nothing else left on Wayland (D80) it has to work.
+4. **Only the start is held back.** The way back from a peer over its edge, `control`, `stop`
+   and the emergency hotkey do not look at the pause. Otherwise it could keep the pointer on
+   the other device.
+5. **Pausing waits until control is here, resuming never does.** While a peer is asked, is
+   controlled or controls this device, `edges pause` is refused, under the lock that the
+   start of control takes too. Resuming takes no input from anyone.
+6. **After a resume the pointer has to be away from every edge that leads out first.**
+   Otherwise the button in the app, reached with the keyboard while the pointer rests at the
+   edge, would cross at the next twitch. Hooks and X11 report every motion, so the next one
+   elsewhere is enough. A capture on Wayland hears nothing until the pointer is pushed over
+   an edge, and says the same before each push, so the controller cannot know where the
+   pointer was. It does not take the first push at an edge: the input goes back after 150 ms
+   with the pointer 12 pixels inside, and the next push must come from there. A picture is
+   never held back and does not count as that first push.
+7. **`crossings()` gives no sides while paused**, so the strips and the barriers go by the way
+   they already had for a device that left. The portal's session stays open, so the desktop
+   has nothing to ask again. A push in the half second before they are gone comes back like
+   one that no peer answers.
+8. **The app warns of a device that only an edge leads to.** Elsewhere the Control button
+   remains. Where the desktop gives the keyboard and mouse away only at an edge or on a
+   picture there is no other way, and the page says so before the pause as well.
+
+Rejected: a pause for a time, which ends while the pointer is somewhere near the edge; one for
+each edge, since a side that never leads out is "Nowhere"; a shortcut, which would be one more
+combination taken from every app; crossing on the first push after a resume, simpler by one
+state, which takes the pointer from someone who left it at the edge.

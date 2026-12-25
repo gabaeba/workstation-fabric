@@ -254,6 +254,26 @@ pub const COMMANDS: &[(&str, &[Entry])] = &[
                 "unplace k7f2qa",
             ),
             entry(
+                "edges",
+                "pause crossing at the edges of the screens",
+                &[
+                    (
+                        "edges",
+                        "Says whether the outer edges are paused, and which device sits at which edge.",
+                    ),
+                    (
+                        "edges pause",
+                        "No edge leads to a device any more. The devices keep their places, and the pointer still controls a device in its picture.",
+                    ),
+                    (
+                        "edges resume",
+                        "The edges lead to the devices again, once the pointer was away from them.",
+                    ),
+                ],
+                "The edges cannot be paused while control is elsewhere. Nothing is saved: a restart of the service ends the pause.",
+                "edges pause",
+            ),
+            entry(
                 "keymap",
                 "change what keys do on a device",
                 &[

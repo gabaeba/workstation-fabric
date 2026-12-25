@@ -11,6 +11,11 @@ publish a version without a section in this file.
 - **Contexts** shows what a switch does before you switch: choose a context, and the page
   draws the monitors as it leaves them and lists what changes on this computer, from what
   to what, and which programs run then. Nothing changes until you press the button.
+- **Pause outer edges** on the Arrangement page and in the menu of the tray or menu bar icon
+  keeps the pointer here at the edges of the screens. The other computers keep their places,
+  and the pointer still enters a monitor that shows one. **Resume edges** ends it, and so
+  does a restart of the background service. `edges`, `edges pause` and `edges resume` do the
+  same on the command line.
 - While another computer gets this one's camera or microphone, the menu of the tray or menu
   bar icon says so at the top, with the name of that computer, and can revoke the access.
 - **Copy here** on the Clipboard page puts an older copy on this computer only. The arrow

@@ -1421,6 +1421,42 @@ fn print_peers(out: &mut String, node: &Node) {
     say!(out, "input {}", describe_ownership(node));
 }
 
+/// `edges [pause|resume]`
+fn edges(out: &mut String, node: &Node, args: &[&str]) -> Result<()> {
+    match args {
+        [] => {}
+        ["pause"] => node.pause_edges(true)?,
+        ["resume"] => node.pause_edges(false)?,
+        _ => bail!("usage: edges [pause|resume]"),
+    }
+    match node.edges_paused() {
+        true => say!(
+            out,
+            "outer edges paused: none leads to a device. A picture of a device still takes the \
+             pointer, and a restart of the service ends the pause"
+        ),
+        false => say!(out, "outer edges not paused"),
+    }
+    let peers = node.peers();
+    let placed = Side::ALL.into_iter().flat_map(|side| {
+        let there = peers.iter().filter(move |p| p.placement == Some(side));
+        there.map(move |p| (side, p))
+    });
+    let mut none = true;
+    for (side, p) in placed {
+        none = false;
+        let state = match p.session {
+            Some(_) => "connected",
+            None => "offline",
+        };
+        say!(out, "{side}: {} {} {state}", p.peer.id.short(), p.peer.name);
+    }
+    if none {
+        say!(out, "no device sits at an edge");
+    }
+    Ok(())
+}
+
 /// `settings [kvm|inject|discovery|notices|shared-control on|off]`
 fn settings(out: &mut String, svc: &Service, args: &[&str]) -> Result<()> {
     let mut file = ServiceSettings::load(&svc.home)?;
@@ -1651,6 +1687,7 @@ pub async fn command(svc: &Service, line: &str) -> Result<Ran> {
         }
         ("keymap", args) => keymap(&mut out, node, args)?,
         ("unplace", [prefix]) => node.place(node.resolve(prefix)?, None)?,
+        ("edges", args) => edges(&mut out, node, args)?,
         ("control", [prefix]) => {
             let peer = node.resolve(prefix)?;
             let name = peer_name(node, peer);

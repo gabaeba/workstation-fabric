@@ -103,6 +103,8 @@ pub enum Command {
         peer: DeviceId,
         side: Option<Side>,
     },
+    /// Pause the outer edges, or let them lead to the placed devices again.
+    PauseEdges(bool),
     /// Replace the key map with these presets, merged in order.
     KeymapUse {
         peer: DeviceId,
@@ -282,7 +284,8 @@ fn capability_word(what: Capability) -> &'static str {
 
 impl Command {
     /// Whether the app marks the change as on its way until the service shows
-    /// it: access, control, pairing, what plays or runs here and a kept volume.
+    /// it: access, control, pairing, what plays or runs here, paused edges and a
+    /// kept volume.
     pub fn needs_confirmation(&self) -> bool {
         matches!(
             self,
@@ -296,6 +299,7 @@ impl Command {
                 | Command::Mute { .. }
                 | Command::Camera { .. }
                 | Command::Setting { .. }
+                | Command::PauseEdges(_)
                 | Command::ContextKeep { .. }
         )
     }
@@ -330,6 +334,8 @@ impl Command {
                 peer,
                 side: Some(side),
             } => format!("place {peer} {side}"),
+            Command::PauseEdges(true) => "edges pause".into(),
+            Command::PauseEdges(false) => "edges resume".into(),
             Command::KeymapUse { peer, presets } => {
                 format!("keymap {peer} use {}", presets.join(" "))
             }
@@ -1678,6 +1684,8 @@ fn planned(snapshot: &Snapshot, plan: &ContextPlan) -> Snapshot {
         })
     });
     desk.displays = shown.collect();
+    // The pause ends with the service; the places are what the context keeps.
+    desk.edges_paused = None;
     desk
 }
 
@@ -2697,6 +2705,10 @@ pub fn tray_menu(service: ServiceView<'_>, os: &str) -> Vec<MenuEntry> {
             run(Command::Release),
         ));
     }
+    if let Some(edges) = edges_switch(s, os) {
+        let action = edges.blocked.is_none().then(|| edges.toggle());
+        entries.push(item(edges.label, action.and_then(run)));
+    }
     entries.push(item(
         tr!("Take input back: {keys}", keys = hotkey(os)),
         None,
@@ -3686,6 +3698,106 @@ pub fn placement_options(peer: &PeerInfo) -> Vec<PlacementOption> {
         .collect()
 }
 
+/// The button on the Arrangement page and the tray's item that pause the outer
+/// edges, or resume them.
+pub struct EdgesSwitch {
+    pub paused: bool,
+    pub label: &'static str,
+    /// Why it cannot be used now. Resuming always can.
+    pub blocked: Option<String>,
+}
+
+impl EdgesSwitch {
+    pub fn toggle(&self) -> Command {
+        Command::PauseEdges(!self.paused)
+    }
+}
+
+/// `None`: no edge leads anywhere, so there is nothing to pause, or the service
+/// is an older one.
+pub fn edges_switch(s: &Snapshot, os: &str) -> Option<EdgesSwitch> {
+    let kind = device_kind(os);
+    if s.edges_paused? {
+        return Some(EdgesSwitch {
+            paused: true,
+            label: tr!("Resume edges"),
+            blocked: None,
+        });
+    }
+    let placed = s.peers.iter().any(|p| p.placement.is_some());
+    (placed && s.running.capture).then(|| EdgesSwitch {
+        paused: false,
+        label: tr!("Pause outer edges"),
+        blocked: match &s.ownership {
+            OwnershipInfo::Local => None,
+            OwnershipInfo::Controlling { peer } => Some(tr!(
+                "Not while this {kind} controls {name}",
+                kind,
+                name = peer_name(s, peer)
+            )),
+            OwnershipInfo::ControlledBy { .. } => Some(tr!(
+                "Not while this {kind} is controlled by {name}",
+                kind,
+                name = controllers_words(s)
+            )),
+        },
+    })
+}
+
+pub fn edges_paused(s: &Snapshot) -> bool {
+    s.edges_paused == Some(true)
+}
+
+/// Whom the pointer does not reach while the edges are paused, and what is left
+/// then.
+#[derive(Debug, PartialEq)]
+pub struct EdgesWarning {
+    pub text: String,
+    pub detail: &'static str,
+}
+
+/// About the connected devices that only an edge leads to. Where control starts
+/// nowhere else it comes before the edges are paused, too.
+pub fn edges_warning(s: &Snapshot) -> Option<EdgesWarning> {
+    let paused = edges_paused(s);
+    if !s.running.capture || s.edges_paused.is_none() || !(paused || s.starts_at_edges) {
+        return None;
+    }
+    let cut = paired_in_order(s).into_iter().filter(|p| {
+        let there = p.placement.is_some() && p.session.is_some();
+        there && monitors_showing(s, &p.peer.id).is_empty()
+    });
+    let names: Vec<String> = cut.map(|p| peer_label(s, p)).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let names = i18n::list(&names);
+    let only = tr!("On this desktop, control starts only at an edge or in a picture.");
+    Some(match (paused, s.starts_at_edges) {
+        (true, false) => EdgesWarning {
+            text: tr!(
+                "While the edges are paused, the pointer does not reach {names}.",
+                names
+            ),
+            detail: tr!("“Control” under Devices still works."),
+        },
+        (true, true) => EdgesWarning {
+            text: tr!(
+                "While the edges are paused, nothing here can control {names}.",
+                names
+            ),
+            detail: only,
+        },
+        (false, _) => EdgesWarning {
+            text: tr!(
+                "If you pause the edges, nothing here can control {names}.",
+                names
+            ),
+            detail: only,
+        },
+    })
+}
+
 fn right(s: &ScreenInfo) -> i64 {
     i64::from(s.x) + i64::from(s.width)
 }
@@ -3714,9 +3826,32 @@ fn edge_monitors(screens: &[ScreenInfo], side: Side) -> (usize, String) {
     (numbers.len(), i18n::list(&numbers))
 }
 
+/// That the outer edges are paused, and which monitors still lead to a device.
+fn paused_caption(snapshot: &Snapshot) -> String {
+    let mut said = vec![tr!("Outer edges paused.").to_string()];
+    let online = paired_in_order(snapshot).into_iter();
+    for p in online.filter(|p| p.session.is_some()) {
+        let numbers = monitors_showing(snapshot, &p.peer.id);
+        let numbers: Vec<String> = numbers.iter().map(ToString::to_string).collect();
+        if !numbers.is_empty() {
+            said.push(trn!(
+                "Monitor {monitors} still leads to {name}.",
+                "Monitors {monitors} still lead to {name}.",
+                n = numbers.len(),
+                monitors = i18n::list(&numbers),
+                name = p.peer.name
+            ));
+        }
+    }
+    said.join(" ")
+}
+
 /// Where the pointer crosses to the placed devices, under the drawing of the
 /// monitors.
 pub fn crossing_caption(snapshot: &Snapshot, os: &str) -> String {
+    if edges_paused(snapshot) {
+        return paused_caption(snapshot);
+    }
     let screens = &snapshot.local_screens;
     let placed = paired_in_order(snapshot).into_iter();
     let ways: Vec<String> = placed
@@ -3785,12 +3920,33 @@ pub fn placed_text(name: &str, side: Option<Side>) -> String {
 }
 
 /// How the pointer reaches a device from here, in sentences: past an edge
-/// for its placement, into its picture for each monitor that shows it.
+/// for its placement, into its picture for each monitor that shows it. While the
+/// edges are paused, that its place is only saved.
 pub fn pointer_sentence(snapshot: &Snapshot, peer: &PeerInfo, os: &str) -> String {
     let name = &peer.peer.name;
     let screens = &snapshot.local_screens;
     let mut parts = Vec::new();
-    if let (Some(side), false) = (peer.placement, screens.is_empty()) {
+    let paused = peer.placement.filter(|_| edges_paused(snapshot));
+    if let Some(side) = paused {
+        let saved = match side {
+            Side::Left => tr!(
+                "Left is saved. The pointer crosses there again once you resume the edges or the background service restarts."
+            ),
+            Side::Right => tr!(
+                "Right is saved. The pointer crosses there again once you resume the edges or the background service restarts."
+            ),
+            Side::Above => tr!(
+                "Above is saved. The pointer crosses there again once you resume the edges or the background service restarts."
+            ),
+            Side::Below => tr!(
+                "Below is saved. The pointer crosses there again once you resume the edges or the background service restarts."
+            ),
+        };
+        parts.push(saved.to_string());
+        if monitors_showing(snapshot, &peer.peer.id).is_empty() {
+            return parts.join(" ");
+        }
+    } else if let (Some(side), false) = (peer.placement, screens.is_empty()) {
         let (n, monitors) = edge_monitors(screens, side);
         parts.push(match side {
             Side::Left => trn!(
@@ -5901,6 +6057,8 @@ pub(crate) mod tests {
             context_report: None,
             context_busy: false,
             context_save_with: true,
+            edges_paused: Some(false),
+            starts_at_edges: false,
             desktop: Default::default(),
             monitors: Vec::new(),
             monitors_at: None,
@@ -6045,6 +6203,8 @@ pub(crate) mod tests {
                 },
                 format!("unplace {full}"),
             ),
+            (Command::PauseEdges(true), "edges pause".into()),
+            (Command::PauseEdges(false), "edges resume".into()),
             (
                 Command::Allow {
                     peer: id,
@@ -6342,6 +6502,8 @@ pub(crate) mod tests {
             ],
         };
         s.contexts[1].plan = Some(plan.clone());
+        // Paused edges are not part of what a switch does.
+        s.edges_paused = Some(true);
         let work = &s.contexts[1];
         let card = context_card(&s, work, "windows");
         assert_eq!(card.state, "5 settings differ on this PC");
@@ -7952,6 +8114,131 @@ pub(crate) mod tests {
         );
     }
 
+    /// Two devices beside this one, the first also on monitor 2.
+    fn placed_two() -> Snapshot {
+        let mut mac = peer(MAC, "MacBook Pro", true);
+        mac.placement = Some(Side::Left);
+        let mut linux = peer(LINUX, "Workstation", true);
+        linux.placement = Some(Side::Above);
+        let mut s = snapshot(vec![mac, linux]);
+        s.displays
+            .push(virtual_display(DeviceId([MAC; 32]), screen(2560)));
+        s
+    }
+
+    #[test]
+    fn edges_can_be_paused_where_they_lead_somewhere_and_always_resumed() {
+        let of = |s: &Snapshot| {
+            let edges = edges_switch(s, "windows")?;
+            Some((edges.toggle().line(), edges.blocked))
+        };
+        // The tray offers the same, near the way to take input back.
+        let tray = |s: &Snapshot, label| {
+            let menu = tray_menu(ServiceView::Connected(s), "windows");
+            find(&menu, label)?;
+            Some(line_of(find(&menu, label)))
+        };
+        let (pause, resume) = ("Pause outer edges", "Resume edges");
+        let mut s = placed_two();
+        assert_eq!(of(&s), Some(("edges pause".into(), None)));
+        assert_eq!(tray(&s, pause), Some(Some("edges pause".into())));
+        assert_eq!(tray(&s, resume), None);
+
+        let mac = DeviceId([MAC; 32]);
+        let elsewhere = [
+            (
+                OwnershipInfo::Controlling { peer: mac },
+                "Not while this PC controls MacBook Pro",
+            ),
+            (
+                OwnershipInfo::ControlledBy { peer: mac },
+                "Not while this PC is controlled by MacBook Pro",
+            ),
+        ];
+        for (ownership, why) in elsewhere {
+            s.ownership = ownership;
+            s.edges_paused = Some(false);
+            assert_eq!(of(&s), Some(("edges pause".into(), Some(why.into()))));
+            assert_eq!(tray(&s, pause), Some(None), "there, but off");
+            s.edges_paused = Some(true);
+            assert_eq!(of(&s), Some(("edges resume".into(), None)));
+            assert_eq!(tray(&s, resume), Some(Some("edges resume".into())));
+        }
+        // No input is captured, or no device is placed: nothing to pause, but a
+        // pause can still be ended.
+        let without: [fn(&mut Snapshot); 2] = [
+            |s| s.running.capture = false,
+            |s| s.peers.iter_mut().for_each(|p| p.placement = None),
+        ];
+        for change in without {
+            let mut s = placed_two();
+            change(&mut s);
+            assert_eq!(of(&s), None);
+            assert_eq!(tray(&s, pause), None);
+            s.edges_paused = Some(true);
+            assert_eq!(of(&s), Some(("edges resume".into(), None)));
+        }
+        // An older service has no such command.
+        let mut s = placed_two();
+        s.edges_paused = None;
+        s.starts_at_edges = true;
+        assert_eq!((of(&s), tray(&s, pause)), (None, None));
+        assert_eq!(edges_warning(&s), None);
+    }
+
+    #[test]
+    fn paused_edges_are_told_with_the_ways_that_are_left() {
+        let mut s = placed_two();
+        assert_eq!(edges_warning(&s), None, "nothing is cut off");
+        s.edges_paused = Some(true);
+        assert_eq!(
+            crossing_caption(&s, "windows"),
+            "Outer edges paused. Monitor 2 still leads to MacBook Pro."
+        );
+        assert_eq!(
+            pointer_sentence(&s, &s.peers[0], "windows"),
+            "Left is saved. The pointer crosses there again once you resume the edges or the \
+             background service restarts. From monitor 1 to the right, into MacBook Pro's picture \
+             on monitor 2. Out again the same way."
+        );
+        assert_eq!(
+            pointer_sentence(&s, &s.peers[1], "windows"),
+            "Above is saved. The pointer crosses there again once you resume the edges or the \
+             background service restarts."
+        );
+        // Only the one that no monitor shows, and only while it is connected.
+        let warned = |s: &Snapshot| edges_warning(s).map(|w| (w.text, w.detail));
+        assert_eq!(
+            warned(&s),
+            Some((
+                "While the edges are paused, the pointer does not reach Workstation.".into(),
+                "“Control” under Devices still works."
+            ))
+        );
+        let nowhere_else = "On this desktop, control starts only at an edge or in a picture.";
+        s.starts_at_edges = true;
+        assert_eq!(
+            warned(&s),
+            Some((
+                "While the edges are paused, nothing here can control Workstation.".into(),
+                nowhere_else
+            ))
+        );
+        s.edges_paused = Some(false);
+        assert_eq!(
+            warned(&s),
+            Some((
+                "If you pause the edges, nothing here can control Workstation.".into(),
+                nowhere_else
+            ))
+        );
+        s.peers[1].session = None;
+        assert_eq!(warned(&s), None);
+        s.edges_paused = Some(true);
+        s.displays.clear();
+        assert_eq!(crossing_caption(&s, "windows"), "Outer edges paused.");
+    }
+
     #[test]
     fn chooser_lines_take_the_monitor_size_rate_hidpi_and_screen() {
         let id = DeviceId([MAC; 32]);
@@ -9114,6 +9401,7 @@ pub(crate) mod tests {
         s.settings.kvm = true;
         s.ownership = OwnershipInfo::ControlledBy { peer: mac };
         s.peers[0].placement = Some(Side::Left);
+        s.edges_paused = Some(true);
         s.peers[0].clipboard_shared = true;
         s.audio_capture = vec![AudioSource::Microphone];
         s.audio = vec![

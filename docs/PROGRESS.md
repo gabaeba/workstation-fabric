@@ -263,6 +263,28 @@ only the chosen devices (D93).
 | Who saves | Done in simulation | `tests/contexts.rs` with three nodes: saved here alone, nobody else has a part or is named, although the setup places one of them; with one chosen, two parts and the third node never named; a list with a stranger, a repeat, this device or 16 others saves nothing; a refusal and a device that left stay members, and an update after the permission fills the part. The console test saves both ways with names of several words. Model test of the form, its line and the most that can be chosen; GPUI test with a device that leaves and one that comes while the form is open, Space on a row, Escape, and the saved context shown after its own report only |
 | On a computer with a second one connected | Not tried | - |
 
+## Pausing the outer edges (2026-12-25)
+
+The edges of the screens can stop leading to other devices without their places being
+changed (D96).
+
+| Item | Status | Evidence |
+|---|---|---|
+| No edge starts control while paused | Done in simulation | Unit tests of `KvmController`; `tests/kvm.rs` between two nodes, with the layout file unchanged. The way back over an edge from control that a command started, and control through a picture and back while paused (`tests/display.rs`), work |
+| Resuming with the pointer at an edge | Done in simulation | Unit tests with the events of the hooks and with those of Wayland: at the edge with and without a held button, after the emergency hotkey, a picture entered right after the resume, a pause that ends while a picture is controlled. `linux_edge` with the real controller: the first push is given back, the next one crosses |
+| Refusals | Done in simulation | `tests/kvm.rs`: while a peer is asked, controlled, or controls this device; a paused device that is controlled can resume |
+| The strips on Wayland | Done in simulation | `wlroots_sway_gives_its_input_away` on a private sway: gone within 700 ms of an empty list of sides, and back after it |
+| The page and the tray | Tested in simulation | Model tests of the button, its reasons, the caption, the position and the warning; GPUI test of the button, also with an older service. Drawn offscreen in WSL2, light and dark, at 1100x720, once at 460x420 and once in German. The window and the menu were not opened |
+| On hardware | Not tried | - |
+
+Left to check by hand:
+
+- Windows and macOS: pause, push into the edge, enter a monitor that shows the device, come
+  back, resume with the pointer resting at the edge, move away and cross.
+- GNOME and KDE Plasma: the same; after the pause the edge gives nothing away, after the
+  resume the desktop does not ask for permission again, and the first push comes back.
+- Hyprland, sway and Xfce: the same.
+
 ## The Windows programs without the Visual C++ runtime (2026-12-22)
 
 On Windows 11 (26100.1742) in a virtual machine without `VCRUNTIME140.dll`, `wsf.exe`

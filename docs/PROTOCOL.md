@@ -421,6 +421,11 @@ Done on the controller (`topology::KvmController`):
 - Pushing past the peer's edge that faces this device ends control and puts
   the local cursor at the proportional point on the local edge. Crossing is
   disarmed after any end of control until the cursor leaves the edge.
+- While the edges are paused (`edges pause`, D96) no edge starts a request. What
+  runs, the way back over the peer's edge and `control` stay as they are. After
+  `edges resume` an edge counts once the cursor was away from every edge that
+  leads out. A capture that sees only pushes at an edge gives the first one after
+  the resume back.
 - `control <peer>` starts at the centre of the peer's primary screen. Without
   a placement there is no return edge; use `stop` or the hotkey.
 
@@ -1353,7 +1358,10 @@ a switch would change here now: `place`, `key_map`, `view`, `sound` with `from` 
 `to`, then `clipboard` with `paused` and `quiet` with `on`)), `context_report` (the last
 operation started here that ended: per device what it did), `context_busy`
 (an operation started here waits for devices), `context_save_with` (the service knows
-`context save-here` and `context save-with`; false from one that predates them), `desktop` (for `launch`,
+`context save-here` and `context save-with`; false from one that predates them), `edges_paused`
+(the outer edges lead to no device until `edges resume`; null from a service that predates
+`edges`), `starts_at_edges` (control starts only at an edge or on a picture here, because the
+desktop lets no program take the keyboard and mouse otherwise), `desktop` (for `launch`,
 `place`, `monitors` and `quiet`: null where this device can, otherwise why
 not), `monitors` (what the last `monitors` command found: key, name, the
 input values offered, the current one), `monitors_at` (when it ran, null

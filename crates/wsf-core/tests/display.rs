@@ -13,7 +13,7 @@ use std::time::Duration;
 use support::*;
 use tokio::sync::{Notify, broadcast};
 use tokio::time::timeout;
-use wsf_core::kvm::{Captured, InjectEvent, Ownership};
+use wsf_core::kvm::{Captured, InjectEvent, Ownership, Side};
 use wsf_core::protocol::{
     ALPN_MEDIA, DisplayEnd, DisplayReject, DisplayReply, DisplayRequest, MediaOpen, ScreenInfo,
     StreamOpen, close, read_frame, write_frame,
@@ -772,6 +772,9 @@ async fn the_pointer_controls_the_peer_through_the_picture() {
     let mut capture = FakeCapture::attach(&pair.viewer);
     let mut ev = pair.viewer.subscribe();
     let source = pair.source.id();
+    // The outer edges are paused, which a picture has nothing to do with.
+    pair.viewer.place(source, Some(Side::Left)).unwrap();
+    pair.viewer.pause_edges(true).unwrap();
     assert!(!capture.motion(1900, 50), "ordinary monitor");
     capture.motion(1950, 40);
     wait_for(&mut ev, "control", is_control_started(source)).await;

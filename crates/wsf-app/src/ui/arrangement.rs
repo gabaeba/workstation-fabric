@@ -13,7 +13,7 @@ use super::kit::{COLUMN, Kind, Tone, Type, Ui, eid, px};
 use super::shell::{connected_word, device_icon};
 use super::{MainWindow, Page, on_run};
 use crate::model::{self, Command, Rect};
-use crate::{tr, trn};
+use crate::{i18n, tr, trn};
 
 /// The least and the most height of the drawing, which grows with the page, and
 /// what is left of it under a monitor for its stand.
@@ -66,22 +66,49 @@ impl MainWindow {
         });
         let detail =
             tr!("Choose where the pointer crosses to another computer. Changes apply at once.");
+        let edges = model::edges_switch(&s, os).map(|edges| {
+            let kind = match edges.paused {
+                true => Kind::Primary,
+                false => Kind::Normal,
+            };
+            let command = edges.toggle();
+            let button = ui
+                .action("edges", Icon::Pointer, edges.label, kind)
+                .debug_selector(|| "edges".into());
+            let button = match edges.blocked {
+                _ if store.live().is_none() => {
+                    ui.off(button, tr!("The background service is not connected"))
+                }
+                _ if store.is_waiting(&command) => {
+                    ui.off(button, i18n::text(super::devices::WAITING))
+                }
+                Some(why) => ui.off(button, why),
+                None => button.on_click(on_run(&self.store, command)),
+            };
+            button.into_any_element()
+        });
+        let paused = model::edges_paused(&s);
+        let warning = model::edges_warning(&s)
+            .map(|w| ui.banner("edges-warning", w.text, Some(w.detail.into()), paused));
         div()
-            .child(ui.header(tr!("Arrangement"), Some(detail.into()), None))
+            .child(ui.header(tr!("Arrangement"), Some(detail.into()), edges))
+            .children(warning)
             .child(drawing)
             .child(ui.flow(COLUMN, devices).mt(px(22.)))
             .children(none)
             .into_any_element()
     }
 
-    /// The monitors to scale, the placed devices beside them with an arrow
-    /// over the edge the pointer crosses, and the same in a sentence. `width` is
-    /// all it takes, `height` what is above the sentence.
+    /// The monitors to scale, the placed devices beside them with an arrow over
+    /// the edge the pointer crosses, or a cross where the edges are paused, and the
+    /// same in a sentence. `width` is all it takes, `height` what is above the
+    /// sentence.
     pub(super) fn drawing(&self, ui: &Ui, s: &Snapshot, width: f32, height: f32) -> Stateful<Div> {
         let t = ui.t;
         let os = std::env::consts::OS;
         let kind = model::device_kind(os);
         let caption = model::crossing_caption(s, os);
+        let paused = model::edges_paused(s);
         // The model lays out without the zoom; `px` puts it back.
         let c = model::canvas(s, width - 2., height - STAND);
         let at = |r: Rect| {
@@ -203,6 +230,8 @@ impl MainWindow {
             let screen = p.screen.as_deref().unwrap_or(tr!("screens unknown"));
             let laptop = device_icon(&p.name) == Icon::Laptop;
             let short = if p.online { screen } else { tr!("Offline") };
+            let mut spoken = vec![p.name.as_str(), screen, state];
+            spoken.extend(paused.then_some(tr!("its edge is paused")));
             drawn.extend(
                 foot(p.rect, laptop)
                     .into_iter()
@@ -212,16 +241,14 @@ impl MainWindow {
                 body(p.rect)
                     .id(eid(format!("canvas-peer-{}", p.id)))
                     .role(Role::Label)
-                    .aria_label(SharedString::from([&p.name, screen, state].join(comma)))
+                    .aria_label(SharedString::from(spoken.join(comma)))
                     .bg(t.card)
                     .border_color(if p.online { t.link } else { t.off })
                     .when(!p.online, |d| d.border_dashed().text_color(t.muted))
                     .child(words(p.name.clone(), vec![short.into()], p.rect))
                     .into_any_element(),
             );
-            if let Some(arrow) = arrow(ui, &c.monitors, p) {
-                drawn.push(arrow);
-            }
+            drawn.extend(between(ui, &c.monitors, p, paused));
         }
         div()
             .id("canvas")
@@ -366,8 +393,14 @@ impl MainWindow {
     }
 }
 
-/// The arrow from the monitors to a device, in the gap between them.
-fn arrow(ui: &Ui, monitors: &[model::CanvasMonitor], p: &model::CanvasPeer) -> Option<AnyElement> {
+/// The arrow from the monitors to a device in the gap between them, or a cross
+/// while the pointer does not go there.
+fn between(
+    ui: &Ui,
+    monitors: &[model::CanvasMonitor],
+    p: &model::CanvasPeer,
+    paused: bool,
+) -> Option<AnyElement> {
     let all = monitors.iter().map(|m| m.rect);
     let all = all.reduce(|a, b| Rect {
         x: a.x.min(b.x),
@@ -384,16 +417,19 @@ fn arrow(ui: &Ui, monitors: &[model::CanvasMonitor], p: &model::CanvasPeer) -> O
         Side::Below => (middle_x, (r.y + all.bottom() + STAND) / 2., 90.),
     };
     let side = 26.;
+    let (icon, turn, color) = match paused {
+        true => (Icon::Close, 0., ui.t.warn),
+        false => (Icon::Arrow, turn, ui.t.link),
+    };
     let turned = gpui::Transformation::rotate(gpui::radians(f32::to_radians(turn)));
     Some(
-        Icon::Arrow
-            .draw()
+        icon.draw()
             .with_transformation(turned)
             .absolute()
             .left(px(x - side / 2.))
             .top(px(y - side / 2.))
             .size(px(side))
-            .text_color(ui.t.link)
+            .text_color(color)
             .into_any_element(),
     )
 }

@@ -578,6 +578,14 @@ fn two_nodes_pair_ping_restart_unpair() {
     a.send("keymap");
     a.expect(&format!("{b_short} beta 3 keys changed, fkeys plain"));
 
+    a.send(&format!("place {b_short} left"));
+    a.send("edges pause");
+    a.expect("outer edges paused");
+    a.expect(&format!("left: {b_short} beta connected"));
+    a.send("edges resume");
+    a.expect("outer edges not paused");
+    a.send(&format!("unplace {b_short}"));
+
     // Both forms are understood; there is no such copy.
     for form in ["here".to_string(), format!("to {b_short}")] {
         a.send(&format!("clipboard copy 7 {form}"));

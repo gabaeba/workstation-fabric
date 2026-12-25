@@ -682,6 +682,18 @@ mod tests {
         let stop = rig.core.stop("lost");
         rig.carry_out(stop);
         assert_eq!(rig.check(), Some((1907, 540)), "where it left");
+
+        // The edges were paused a moment ago, and the strip is still there. The
+        // first push after they lead out again comes back too, the next crosses.
+        let mut rig = Rig::new();
+        for paused in [true, false] {
+            rig.core.pause_edges(paused);
+            rig.enter((1920, 300));
+            assert!(!rig.core.is_away());
+            std::thread::sleep(ASK);
+            assert_eq!(rig.check(), Some((1907, 300)));
+        }
+        rig.cross();
     }
 
     /// The peer accepts after the input went back: nobody would use it, and
