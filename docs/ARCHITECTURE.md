@@ -237,7 +237,7 @@ machines can be tested without codecs or windows. `listen`, `unlisten`,
 of one peer, whose real adapters `--test-display` keeps;
 `--test-audio` replaces the audio host by the synthetic one, which sends tones
 and only counts what it plays. `contexts` lists the workstation contexts and
-`context save|update|switch|rename|delete|show` works on one, named by ID, ID
+`context save|save-here|save-with|update|switch|rename|delete|show` works on one, named by ID, ID
 prefix or name; `context <ctx> clipboard <id> on|off`, `context <ctx>
 forget <id>` and `context <ctx> keep <id>` change this device's part only. Save, update, switch, rename and
 delete return at once and run on a task of their own: this device's part
@@ -395,7 +395,8 @@ Inside the crate:
   page shows it while the snapshot says an operation waits and the report has
   not changed, else a general line, and the operation buttons are off. The
   tray's "Save current setup…" sets a flag in the store that the window takes
-  when it opens or is already open. The Contexts page shows one
+  when it opens or is already open. The Contexts page shows "Save
+  current setup" while that is open, with the chosen devices by ID, or one
   context, kept by its ID, else the active one; everything it holds is folded
   under it. "Open an app…" and "Other app…" ask GPUI's `prompt_for_paths`
   for one file (on macOS also a folder, so an app bundle can be chosen;

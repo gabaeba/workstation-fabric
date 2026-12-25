@@ -11,6 +11,12 @@ publish a version without a section in this file.
 - **Contexts** shows what a switch does before you switch: choose a context, and the page
   draws the monitors as it leaves them and lists what changes on this computer, from what
   to what, and which programs run then. Nothing changes until you press the button.
+- **Save current setup** asks who saves. At first only this computer does; select others
+  to have them save and switch their own setups too. A computer whose screen or sound you
+  use here need not be selected. One that refuses or goes offline stays in the context, and
+  **Update** saves its part later.
+- `context save-here <name>` and `context save-with <device>[,<device>...] <name>` do the
+  same on the command line. `context save <name>` still asks every connected device.
 - After you changed the volume by hand, **Keep 35% in Work** saves only that in the active
   context. Before, updating the context saved the whole setup, on every computer in it.
 - `context <context> keep <device>` does the same on the command line, and
@@ -21,6 +27,8 @@ publish a version without a section in this file.
 - **Contexts** has one page for the chosen context instead of a card for each. Update,
   Rename and Delete are under **More**, which says what an update saves and which
   computers it asks. All settings and actions are under **Saved settings and actions**.
+- Saving in the app no longer asks every connected computer.
+- After a save the new context shows, with who saved it. The active context stays.
 - The result of the last switch says on which computers it was not applied, and how to
   prepare one that has no part of the context. A display or sound that the active context
   asks for and that does not run has a line of its own with the reason.

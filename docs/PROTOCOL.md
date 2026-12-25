@@ -1352,7 +1352,8 @@ predates it: `placements` and `views` as the part holds them, and `differences`,
 a switch would change here now: `place`, `key_map`, `view`, `sound` with `from` and
 `to`, then `clipboard` with `paused` and `quiet` with `on`)), `context_report` (the last
 operation started here that ended: per device what it did), `context_busy`
-(an operation started here waits for devices), `desktop` (for `launch`,
+(an operation started here waits for devices), `context_save_with` (the service knows
+`context save-here` and `context save-with`; false from one that predates them), `desktop` (for `launch`,
 `place`, `monitors` and `quiet`: null where this device can, otherwise why
 not), `monitors` (what the last `monitors` command found: key, name, the
 input values offered, the current one), `monitors_at` (when it ran, null

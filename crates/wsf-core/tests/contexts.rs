@@ -236,6 +236,88 @@ async fn a_saved_context_switches_both_devices_back() {
     b.shutdown().await;
 }
 
+/// A device that was not chosen must not be asked or named, whoever is connected
+/// and whatever the setup shows of it; a chosen one stays named until it can
+/// save its part.
+#[tokio::test]
+async fn only_the_chosen_devices_save_a_new_context() {
+    let ids = ["ctx-choose-a", "ctx-choose-b", "ctx-choose-c"].map(new_home);
+    let [(a_home, a_id), (b_home, b_id), (c_home, c_id)] = ids;
+    for other in [b_id, c_id] {
+        trust(&a_home, other);
+    }
+    trust(&b_home, a_id);
+    trust(&c_home, a_id);
+    let b = start_at(b_home, localhost(), "ctx-b").await;
+    let c = start_at(c_home, localhost(), "ctx-c").await;
+    // Both would save if they were asked.
+    allow_contexts(&b, a_id);
+    allow_contexts(&c, a_id);
+    let mut cfg = config(a_home.clone(), localhost(), "ctx-a");
+    cfg.manual_addrs = vec![b.local_addr(), c.local_addr()];
+    let a = Node::start(cfg).await.unwrap();
+    ready(&a, b_id).await;
+    ready(&a, c_id).await;
+    a.place(b_id, Some(Side::Left)).unwrap();
+    let here = |node: &Node| node.contexts().contexts.len();
+
+    // A list that is wrong anywhere saves nothing and asks nobody.
+    let stranger = Identity::generate().unwrap().id();
+    let many: Vec<DeviceId> = (1..=16).map(|n| DeviceId([n; 32])).collect();
+    for bad in [
+        &[b_id, a_id][..],
+        &[b_id, c_id, b_id],
+        &[b_id, stranger],
+        &many,
+    ] {
+        assert!(a.save_context_with("Desk", bad).await.is_err(), "{bad:?}");
+    }
+    assert_eq!((here(&a), here(&b), here(&c)), (0, 0, 0));
+    assert!(!a_home.join("contexts.json").exists());
+
+    let alone = a.save_context_with("Writing", &[]).await.unwrap();
+    assert_eq!(alone.devices.len(), 1);
+    assert_eq!((here(&a), here(&b), here(&c)), (1, 0, 0));
+    let kept = part(&a, alone.id).unwrap();
+    assert!(kept.devices.is_empty());
+    assert_eq!(kept.setup, placed(b_id, Side::Left));
+    // Nor does a switch or an update later bring them in.
+    a.switch_context(alone.id).await.unwrap();
+    assert_eq!(a.update_context(alone.id).await.unwrap().devices.len(), 1);
+    assert_eq!((here(&b), here(&c)), (0, 0));
+
+    let two = a.save_context_with("Desk", &[b_id]).await.unwrap();
+    no_errors(outcome(&two, b_id));
+    assert_eq!(part(&b, two.id).unwrap().devices, [a_id], "c is not named");
+    assert_eq!(part(&a, two.id).unwrap().devices, [b_id]);
+    assert_eq!(here(&c), 0);
+    assert!(a.save_context_with("desk", &[]).await.is_err(), "the name");
+
+    // Refused, then filled by an update once it is allowed.
+    c.set_allow(a_id, Capability::Contexts, false).unwrap();
+    let refused = a.save_context_with("Calls", &[c_id]).await.unwrap();
+    assert_eq!(outcome(&refused, c_id), &DeviceOutcome::NotAllowed);
+    assert_eq!(part(&a, refused.id).unwrap().devices, [c_id]);
+    allow_contexts(&c, a_id);
+    no_errors(outcome(&a.update_context(refused.id).await.unwrap(), c_id));
+    assert_eq!(part(&c, refused.id).unwrap().name, "Calls");
+
+    // Gone between the choice and the save.
+    let mut events = a.subscribe();
+    b.shutdown().await;
+    until(&mut events, "b is gone", || {
+        a.peers()
+            .iter()
+            .all(|p| p.peer.id != b_id || p.session.is_none())
+    })
+    .await;
+    let gone = a.save_context_with("Night", &[b_id]).await.unwrap();
+    assert_eq!(outcome(&gone, b_id), &DeviceOutcome::NotConnected);
+    assert_eq!(part(&a, gone.id).unwrap().devices, [b_id]);
+    a.shutdown().await;
+    c.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_device_that_does_not_allow_contexts_is_left_alone() {
     let (a, b) = pair("ctx-denied").await;

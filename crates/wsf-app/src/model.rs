@@ -14,7 +14,7 @@ use wsf_core::clip::{
 use wsf_core::context::{
     self, Action, ContextAction, ContextItem, ContextPlan, ContextReport, DeviceOutcome,
     DeviceReport, Difference, ItemKind, ItemReport, KeepVolume, MAX_ACTION_TEXT, MAX_ARGS,
-    MAX_CONTEXT_NAME, Playing, Shown,
+    MAX_CONTEXT_DEVICES, MAX_CONTEXT_NAME, MAX_CONTEXTS, Playing, Shown,
 };
 use wsf_core::control::{
     AudioInfo, ContextInfo, DisplayInfo, EventLine, KeyMapInfo, LineKind, OwnershipInfo,
@@ -162,8 +162,12 @@ pub enum Command {
         what: Setting,
         on: bool,
     },
-    /// Save this setup as a new context with this name.
-    ContextSave(String),
+    /// Save this setup as a new context with this name, here and on the devices
+    /// `with`; `None`: on every connected one, all that an older service can.
+    ContextSave {
+        name: String,
+        with: Option<Vec<DeviceId>>,
+    },
     /// Contexts are named by their full ID, 32 hex digits.
     ContextUpdate(String),
     ContextSwitch(String),
@@ -370,7 +374,17 @@ impl Command {
                 };
                 format!("settings {what} {}", if *on { "on" } else { "off" })
             }
-            Command::ContextSave(name) => format!("context save {name}"),
+            Command::ContextSave { name, with: None } => format!("context save {name}"),
+            Command::ContextSave {
+                name,
+                with: Some(devices),
+            } => match devices.is_empty() {
+                true => format!("context save-here {name}"),
+                false => {
+                    let ids: Vec<String> = devices.iter().map(ToString::to_string).collect();
+                    format!("context save-with {} {name}", ids.join(","))
+                }
+            },
             Command::ContextUpdate(id) => format!("context update {id}"),
             Command::ContextSwitch(id) => format!("context switch {id}"),
             Command::ContextRename { id, name } => format!("context rename {id} {name}"),
@@ -2195,9 +2209,169 @@ pub fn name_command(name_for: &NameFor, text: &str) -> Result<Command, &'static 
         return Err(tr!("A name has at most 40 characters."));
     }
     Ok(match rename {
-        None => Command::ContextSave(name),
+        None => Command::ContextSave { name, with: None },
         Some(id) => Command::ContextRename { id, name },
     })
+}
+
+/// The devices besides this one that a context can name.
+const MAX_MEMBERS: usize = MAX_CONTEXT_DEVICES - 1;
+
+/// A device that can save its own part of a new context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRow {
+    pub id: DeviceId,
+    pub name: String,
+    pub detail: String,
+    pub connected: bool,
+    pub on: bool,
+    /// Why it cannot be chosen: there are as many as a context can name.
+    pub full: Option<String>,
+}
+
+/// "Save current setup": what this device saves, and who saves with it.
+pub struct SaveForm {
+    /// The setup of this device in words.
+    pub here: String,
+    /// The connected devices, and the chosen ones that went away.
+    pub members: Vec<MemberRow>,
+    /// That a device used here need not save anything itself.
+    pub note: Option<String>,
+    /// "2 computers selected".
+    pub count: String,
+}
+
+/// The chosen devices that are still paired.
+fn members<'a>(s: &'a Snapshot, chosen: &'a [DeviceId]) -> impl Iterator<Item = DeviceId> + 'a {
+    let paired = |id: &DeviceId| s.peers.iter().any(|p| p.peer.id == *id);
+    chosen.iter().copied().filter(paired)
+}
+
+/// `None` from a service that asks every connected device.
+pub fn save_form(s: &Snapshot, chosen: &[DeviceId], os: &str) -> Option<SaveForm> {
+    if !s.context_save_with {
+        return None;
+    }
+    let kind = device_kind(os);
+    let count = members(s, chosen).count();
+    let rows = s.peers.iter().filter_map(|p| {
+        let on = chosen.contains(&p.peer.id);
+        let session = p.session.as_ref();
+        (on || session.is_some()).then(|| MemberRow {
+            id: p.peer.id,
+            name: peer_label(s, p),
+            detail: match session {
+                Some(session) => {
+                    format!(
+                        "{} · {}",
+                        tr!("Connected"),
+                        platform_label(&session.platform)
+                    )
+                }
+                None => tr!("Offline. It stays on the list for a later update.").into(),
+            },
+            connected: session.is_some(),
+            on,
+            full: (!on && count >= MAX_MEMBERS).then(|| {
+                tr!(
+                    "A context has at most {n} computers",
+                    n = MAX_CONTEXT_DEVICES
+                )
+            }),
+        })
+    });
+    let mut rows: Vec<MemberRow> = rows.collect();
+    // By name, so that a row keeps its place when a device connects or leaves.
+    rows.sort_by_key(|r| (r.name.to_lowercase(), r.id));
+    let shows = |id: &DeviceId| {
+        let mut displays = s.displays.iter().filter(is_display);
+        displays.any(|d| d.role == DisplayRole::Viewer && d.peer == *id)
+            || (s.audio.iter()).any(|a| a.role == AudioRole::Listener && a.peer == *id)
+    };
+    let unchosen = |p: &&PeerInfo| shows(&p.peer.id) && !chosen.contains(&p.peer.id);
+    let used: Vec<&PeerInfo> = s.peers.iter().filter(unchosen).collect();
+    Some(SaveForm {
+        here: setup_words(s),
+        members: rows,
+        note: match used.as_slice() {
+            [] => None,
+            [one] => Some(tr!(
+                "{name} need not be selected to show its screen or play its sound here. Its own \
+                 setup then stays as it is when you switch.",
+                name = one.peer.name
+            )),
+            _ => Some(
+                tr!(
+                    "Computers need not be selected to show their screens or play their sound here. \
+                     Their own setups then stay as they are when you switch."
+                )
+                .into(),
+            ),
+        },
+        count: match count {
+            0 => tr!("Only this {kind}", kind),
+            n => trn!("1 computer selected", "{n} computers selected", n = n + 1),
+        },
+    })
+}
+
+/// What a save keeps of this device, in words: where devices sit, what its
+/// monitors show, what it plays and which keys it changes. Never a camera.
+fn setup_words(s: &Snapshot) -> String {
+    let mut words = Vec::new();
+    for p in paired_in_order(s) {
+        if let Some(side) = p.placement {
+            words.push(i18n::labeled(&p.peer.name, side_title(side)));
+        }
+    }
+    let displays = s.displays.iter().filter(is_display);
+    for d in displays.filter(|d| d.role == DisplayRole::Viewer) {
+        let name = peer_name(s, &d.peer);
+        let n = d.screen.as_ref().and_then(|m| place_number(s, m));
+        words.push(match n {
+            Some(n) => tr!("{name} on monitor {n}", name, n),
+            None => tr!("{name} on a monitor that is not connected", name),
+        });
+    }
+    for a in s.audio.iter().filter(|a| a.role == AudioRole::Listener) {
+        let playing = Playing {
+            to: a.to,
+            volume: a.volume,
+            muted: a.muted,
+        };
+        let title = sound_title(&peer_name(s, &a.peer), a.source);
+        words.push(i18n::labeled(&title, &playing_words(&playing, true)));
+    }
+    for map in &s.keymaps {
+        let text = format!("key map for {}", peer_name(s, &map.peer));
+        words.push(capitalized(&i18n::service(&text)));
+    }
+    match words.is_empty() {
+        true => capitalized(&i18n::service("nothing set")),
+        false => words.join(" · "),
+    }
+}
+
+/// The line that saves this setup as a new context on `chosen`, or why the
+/// typed name cannot be one here.
+pub fn save_command(
+    s: &Snapshot,
+    text: &str,
+    chosen: &[DeviceId],
+) -> Result<Command, &'static str> {
+    let command = name_command(&NameFor::Save, text)?;
+    let Command::ContextSave { name, .. } = command else {
+        return Ok(command);
+    };
+    let lower = name.to_lowercase();
+    if s.contexts.iter().any(|c| c.name.to_lowercase() == lower) {
+        return Err(tr!("Another context here has this name."));
+    }
+    if s.contexts.len() >= MAX_CONTEXTS {
+        return Err(tr!("There are 32 contexts already. Delete one first."));
+    }
+    let with = s.context_save_with.then(|| members(s, chosen).collect());
+    Ok(Command::ContextSave { name, with })
 }
 
 /// What the Contexts page says while `command`, sent from the app, waits for
@@ -2209,7 +2383,7 @@ pub fn context_busy_label(command: &Command, snapshot: &Snapshot) -> Option<Stri
         found.map(|c| &c.name)
     };
     Some(match command {
-        Command::ContextSave(name) => tr!("Saving {name}…", name),
+        Command::ContextSave { name, .. } => tr!("Saving {name}…", name),
         Command::ContextUpdate(id) => tr!("Saving {name} again…", name = name(id)?),
         Command::ContextSwitch(id) => tr!("Switching to {name}…", name = name(id)?),
         Command::ContextRename { id, name: new } => {
@@ -2247,7 +2421,7 @@ pub struct ReportRow {
     pub warn: bool,
     /// Each item that failed, with its error.
     pub failures: Vec<String>,
-    /// How to prepare a device that has no part of the context.
+    /// How a device that did not do its part gets one.
     pub hint: Option<String>,
 }
 
@@ -2300,13 +2474,18 @@ pub fn context_report(snapshot: &Snapshot, os: &str) -> Option<LastResult> {
             summary: capitalized(&summary),
             warn,
             failures,
-            hint: (d.outcome == DeviceOutcome::Unknown).then(|| {
-                tr!(
+            hint: match (&d.outcome, report.op) {
+                (DeviceOutcome::Unknown, _) => Some(tr!(
                     "To include it, set it up, then open More here and use \u{201c}Update from current \
                      setup\u{201d}. That saves this {kind} again too.",
                     kind
-                )
-            }),
+                )),
+                (DeviceOutcome::Done { .. }, _) => None,
+                (_, ContextAction::Save | ContextAction::Update) => Some(
+                    tr!("It stays in the context: a later update saves its part.").into(),
+                ),
+                _ => None,
+            },
         }
     });
     let rows: Vec<ReportRow> = rows.collect();
@@ -5502,6 +5681,7 @@ pub(crate) mod tests {
             contexts: Vec::new(),
             context_report: None,
             context_busy: false,
+            context_save_with: true,
             desktop: Default::default(),
             monitors: Vec::new(),
             monitors_at: None,
@@ -5654,7 +5834,10 @@ pub(crate) mod tests {
                 format!("deny {full} contexts"),
             ),
             (
-                Command::ContextSave("Work".into()),
+                Command::ContextSave {
+                    name: "Work".into(),
+                    with: None,
+                },
                 "context save Work".into(),
             ),
             (
@@ -6094,6 +6277,20 @@ pub(crate) mod tests {
         let hint = rows[2].hint.as_deref().unwrap();
         assert!(hint.contains("Update from current setup"), "{hint}");
 
+        // One that refused to save says how to get its part later.
+        report.op = ContextAction::Save;
+        report.devices[2].outcome = DeviceOutcome::NotAllowed;
+        s.context_report = Some(report.clone());
+        let last = context_report(&s, "windows").unwrap();
+        assert!(last.headline.starts_with("Saved on this PC · "));
+        assert!(last.headline.ends_with("Not on Linux workstation"));
+        assert!(last.rows[2].summary.contains("on Linux workstation, allow"));
+        let hint = last.rows[2].hint.as_deref();
+        assert_eq!(
+            hint,
+            Some("It stays in the context: a later update saves its part.")
+        );
+
         // A delete that a device keeps says so as a failure.
         report.op = ContextAction::Delete;
         report.devices.truncate(2);
@@ -6382,6 +6579,98 @@ pub(crate) mod tests {
         );
         assert!(name_command(&NameFor::Save, &"x".repeat(41)).is_err());
         assert!(name_command(&NameFor::Save, &"é".repeat(40)).is_ok());
+    }
+
+    /// Who saves is chosen by device: nobody at first, a chosen one that went away
+    /// stays, and the line names each in full. Another name than one that is here,
+    /// because the service's refusal comes only after the form is gone.
+    #[test]
+    fn the_save_form_lists_who_can_save_and_what_this_device_saves() {
+        let mut s = with_contexts();
+        let (mac, linux) = (DeviceId([MAC; 32]), DeviceId([LINUX; 32]));
+        s.peers[0].placement = Some(Side::Left);
+        s.peers.push(peer(0xcc, "Attic PC", true));
+        s.displays = vec![
+            virtual_display(mac, screen(2560)),
+            DisplayInfo {
+                target: DisplayTarget::Camera,
+                screen: None,
+                ..virtual_display(mac, screen(0))
+            },
+        ];
+        s.audio = vec![playing(mac)];
+        let names = |form: &SaveForm| -> Vec<(String, bool)> {
+            let rows = form.members.iter();
+            rows.map(|r| (r.name.clone(), r.on)).collect()
+        };
+        let form = save_form(&s, &[], "windows").unwrap();
+        assert_eq!(
+            names(&form),
+            [("Attic PC".into(), false), ("MacBook Pro".into(), false)]
+        );
+        assert_eq!(form.count, "Only this PC");
+        assert_eq!(
+            form.here,
+            "MacBook Pro: Left · MacBook Pro on monitor 2 · \
+             MacBook Pro's sound: Speakers, 70% volume"
+        );
+        assert!(form.note.unwrap().starts_with("MacBook Pro need not"));
+
+        let form = save_form(&s, &[linux, mac], "windows").unwrap();
+        assert_eq!(
+            names(&form),
+            [
+                ("Attic PC".into(), false),
+                ("Linux workstation".into(), true),
+                ("MacBook Pro".into(), true)
+            ]
+        );
+        assert!(form.members[1].detail.starts_with("Offline"));
+        assert_eq!(form.count, "3 computers selected");
+        assert_eq!(form.note, None);
+
+        let line = |s: &Snapshot, name, chosen: &[DeviceId]| {
+            save_command(s, name, chosen).map(|c| c.line())
+        };
+        assert_eq!(
+            line(&s, " Late  calls ", &[]),
+            Ok("context save-here Late calls".into())
+        );
+        // One that was unpaired meanwhile is not asked for.
+        assert_eq!(
+            line(&s, "Late calls", &[linux, DeviceId([9; 32]), mac]),
+            Ok(format!("context save-with {linux},{mac} Late calls"))
+        );
+        assert_eq!(
+            line(&s, "work", &[]),
+            Err("Another context here has this name.")
+        );
+        assert_eq!(line(&s, " ", &[]), Err("Type a name."));
+
+        // The most that a context can name, this device included, is 16.
+        let mut many = s.clone();
+        many.peers = (20..36).map(|b| peer(b, "Node", true)).collect();
+        let chosen: Vec<DeviceId> = (20..35).map(|b| DeviceId([b; 32])).collect();
+        let form = save_form(&many, &chosen, "windows").unwrap();
+        let full = form.members.iter().filter(|r| r.full.is_some());
+        let full: Vec<DeviceId> = full.map(|r| r.id).collect();
+        assert_eq!(full, [DeviceId([35; 32])]);
+        assert_eq!(form.count, "16 computers selected");
+
+        // An older service asks every connected device: no choice is offered.
+        s.context_save_with = false;
+        assert!(save_form(&s, &[mac], "windows").is_none());
+        assert_eq!(
+            line(&s, "Late calls", &[mac]),
+            Ok("context save Late calls".into())
+        );
+
+        s.displays.clear();
+        s.audio.clear();
+        s.peers[0].placement = None;
+        s.context_save_with = true;
+        let form = save_form(&s, &[], "windows").unwrap();
+        assert_eq!((form.here.as_str(), form.note), ("Nothing set", None));
     }
 
     /// The tray's Contexts submenu: a check per context, the active one

@@ -2061,7 +2061,7 @@ switch would grant rights).
 Would change: users who want to edit another device's part from one place;
 a need to catch up a device that was offline during a switch.
 
-## D59. Switching across devices: one stream per request, a new permission (2026-12-21, extended by D92)
+## D59. Switching across devices: one stream per request, a new permission (2026-12-21, point 6 amended by D93, extended by D92)
 
 Decided without review on 2026-12-21.
 
@@ -3428,3 +3428,32 @@ drawing, the differences and the button to keep a volume.
 
 Rejected: reading the descriptions that the service writes for people; asking the peers for
 their setups, which D58 keeps on each device; keeping any difference, for the reason in point 4.
+
+## D93. Who saves a context is chosen (2026-12-24)
+
+Decided on 2026-12-24. A save in the app named every device that was connected, so that a
+computer which happened to be online got a part, or a refusal, for a setup that only used a
+screen of it here.
+
+1. **Nobody is asked unless chosen.** "Save current setup" shows what this device saves in one
+   line and lists the connected devices with nothing checked. A device that supplies a screen
+   or a sound here does so with its own permissions and needs no part of the context; the form
+   says so. `Node::save_context_with` takes exactly the chosen ones, and an empty list is this
+   device alone (amends D59 point 6).
+2. **A choice belongs to a device, not to a row.** It is kept by device ID while the form is
+   open. A device that connects meanwhile is not checked, and a chosen one that goes offline
+   stays in the list, marked. The service checks the whole list before it writes anything: each
+   one paired, none twice, this device not among them, at most 15.
+3. **A chosen device stays a member** if it refuses or is away, as before, so that an update
+   fills its part later. The result says on which device to allow it. It can be removed under
+   the saved settings.
+4. **After a save its context shows**, if this window sent it, because that is where its
+   result is. The active context does not change.
+5. **The command line keeps `context save`**, which asks every connected device, because scripts
+   use it. `context save-here` and `context save-with` choose. They are first words like `save`:
+   a context with such a name is named by its ID.
+6. **`context_save_with` in the snapshot** says that the service knows these commands. With an
+   older one the form has the name only and says that every connected device is asked.
+
+Rejected: saving everywhere and removing the others afterwards, which asks them first; checking
+the devices that the setup uses, which is the case the choice is for.

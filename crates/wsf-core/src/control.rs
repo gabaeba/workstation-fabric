@@ -256,6 +256,10 @@ pub struct Snapshot {
     /// A context operation started here waits for peers.
     #[serde(default)]
     pub context_busy: bool,
+    /// `context save-here` and `context save-with` choose who saves; false from
+    /// a service that predates them.
+    #[serde(default)]
+    pub context_save_with: bool,
     /// What this device can do for the local actions and policies of
     /// contexts.
     #[serde(default)]

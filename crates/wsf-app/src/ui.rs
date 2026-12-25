@@ -17,6 +17,7 @@ use gpui::{
 };
 use wsf_core::DeviceId;
 use wsf_core::audio::AudioSource;
+use wsf_core::context::{ContextAction, ContextReport};
 use wsf_core::control::{MAX_LINES, PairingPrompt, Snapshot};
 use wsf_core::desktop::Area;
 use wsf_core::files::queued_id;
@@ -974,6 +975,12 @@ pub struct MainWindow {
     /// The context whose "More" is open, by ID.
     context_more: Option<String>,
     more_focus: FocusHandle,
+    save_focus: FocusHandle,
+    /// The devices chosen to save a new context with this one.
+    members: Vec<DeviceId>,
+    /// The name of a context that this window is saving, and the report there was
+    /// when it was sent: the context shows once its own arrives.
+    saving: Option<(String, Option<ContextReport>)>,
     /// The context whose Delete asks for confirmation, by ID.
     confirm_delete: Option<String>,
     /// An open chooser of a context's card, with the context's ID.
@@ -1134,6 +1141,9 @@ impl MainWindow {
             context: None,
             context_more: None,
             more_focus: cx.focus_handle(),
+            save_focus: cx.focus_handle(),
+            members: Vec::new(),
+            saving: None,
             confirm_delete: None,
             action_chooser: None,
             list_files: None,
@@ -1178,6 +1188,12 @@ impl MainWindow {
     /// For renders: what the Clipboard page lists.
     pub fn list_files(&mut self, files: bool) {
         self.list_files = Some(files);
+    }
+
+    /// For renders: opens "Save current setup" with a name and chosen devices.
+    pub fn open_save(&mut self, name: &str, members: &[DeviceId]) {
+        self.edit_text(EditFor::Line(NameFor::Save), name);
+        self.members = members.to_vec();
     }
 
     /// For renders: shows the context with this ID.
@@ -1294,12 +1310,41 @@ impl MainWindow {
         if self.dialog.is_some_and(gone) {
             self.close_dialog(window, cx);
         }
-        // The tray's "Save current setup…", once no pairing question is open.
+        // The tray's "Save current setup…", once no pairing question is open. A
+        // form that is open already keeps what is in it.
         if self.store.read(cx).save_context && self.shown_prompt.is_none() {
             self.store.update(cx, |s, _| s.save_context = false);
-            self.go(Page::Contexts, cx);
-            self.open_name(NameFor::Save, "", cx);
+            if self.page != Page::Contexts || !self.is_saving() {
+                self.go(Page::Contexts, cx);
+                self.open_name(NameFor::Save, "", cx);
+            }
+            self.focus_name = true;
             self.dialog = None;
+        }
+        self.show_saved(cx);
+    }
+
+    /// Whether "Save current setup" is open.
+    fn is_saving(&self) -> bool {
+        let edit = self.name.as_ref().map(|n| &n.name_for);
+        edit == Some(&EditFor::Line(NameFor::Save))
+    }
+
+    /// Shows the context that this window saved, with who saved it.
+    fn show_saved(&mut self, cx: &App) {
+        let store = self.store.read(cx);
+        let Some(s) = store.live() else {
+            // Its answer is lost with the connection.
+            self.saving = None;
+            return;
+        };
+        let report = s.context_report.as_ref();
+        let ours = |(name, before): &mut (String, Option<ContextReport>)| {
+            report != before.as_ref()
+                && report.is_some_and(|r| r.op == ContextAction::Save && r.name == *name)
+        };
+        if self.saving.take_if(ours).is_some() {
+            self.context = report.map(|r| r.id.to_string());
         }
     }
 
@@ -1320,6 +1365,7 @@ impl MainWindow {
     /// it.
     fn open_name(&mut self, name_for: NameFor, text: &str, cx: &mut Context<Self>) {
         self.edit_text(EditFor::Line(name_for), text);
+        self.members.clear();
         self.confirm_delete = None;
         self.action_chooser = None;
         cx.notify();
@@ -1401,14 +1447,11 @@ impl MainWindow {
             return self.close_dialog(window, cx);
         }
         // Back to where the field was opened, if that still shows.
-        let renamed = matches!(
-            self.name.take().map(|n| n.name_for),
-            Some(EditFor::Line(NameFor::Rename(_)))
-        );
         self.color = None;
-        let back = match renamed {
-            true => &self.more_focus,
-            false => &self.focus,
+        let back = match self.name.take().map(|n| n.name_for) {
+            Some(EditFor::Line(NameFor::Rename(_))) => &self.more_focus,
+            Some(EditFor::Line(NameFor::Save)) => &self.save_focus,
+            _ => &self.focus,
         };
         window.focus(back, cx);
         cx.notify();
@@ -1422,15 +1465,23 @@ impl MainWindow {
             Some(EditFor::Color) | None => return,
             Some(EditFor::Line(_)) => {}
         }
-        let can_send = self.store.read(cx).live().is_some_and(|s| !s.context_busy);
-        let Some(edit) = self.name.as_mut().filter(|_| can_send) else {
+        let live = self.store.read(cx).live().filter(|s| !s.context_busy);
+        let (Some(edit), Some(s)) = (self.name.as_mut(), live) else {
             return;
         };
         let EditFor::Line(name_for) = &edit.name_for else {
             return;
         };
-        match model::name_command(name_for, &edit.text.text) {
+        let text = &edit.text.text;
+        let command = match name_for {
+            NameFor::Save => model::save_command(s, text, &self.members),
+            _ => model::name_command(name_for, text),
+        };
+        match command {
             Ok(command) => {
+                if let Command::ContextSave { name, .. } = &command {
+                    self.saving = Some((name.clone(), s.context_report.clone()));
+                }
                 self.send(command, cx);
                 self.close_name(window, cx);
             }
@@ -2449,5 +2500,107 @@ mod tests {
         assert!(cx.debug_bounds("context-update").is_none());
         click(cx, "context-switch");
         assert_eq!(lines(&sent), [format!("context switch {WORK}")]);
+    }
+    /// The tray and the button open the same form. A choice belongs to a device,
+    /// whatever comes and goes meanwhile, and only what this window saved is shown
+    /// after it.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "GPUI records element bounds only in debug builds"
+    )]
+    fn a_new_context_is_saved_by_the_chosen_devices_and_then_shown(cx: &mut TestAppContext) {
+        use wsf_core::context::ContextId;
+        let mac = crate::model::tests::online_mac();
+        let id = mac.peer.id;
+        let (store, view, sent, cx) = connected(cx, vec![mac], Page::Devices);
+        let edit = |cx: &mut VisualTestContext, change: &dyn Fn(&mut Snapshot)| {
+            store.update(cx, |s, cx| {
+                let mut snapshot = s.snapshot.clone().unwrap();
+                change(&mut snapshot);
+                s.apply(FromService::Snapshot(Box::new(snapshot)));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let tray = |cx: &mut VisualTestContext| {
+            store.update(cx, |s, cx| {
+                s.save_context = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let type_name = |cx: &mut VisualTestContext, name: &str| {
+            view.update_in(cx, |v, window, cx| {
+                v.edit_name(window, cx, |t| t.replace(None, name, false))
+            });
+            cx.run_until_parked();
+        };
+        let row = row_of("save-member-", id);
+        let chosen = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.members.clone());
+
+        tray(cx);
+        assert!(chosen(cx).is_empty(), "nobody is chosen at first");
+        type_name(cx, "Writing");
+        // From the name to the first computer, without a mouse.
+        cx.simulate_keystrokes("tab");
+        let keystroke = gpui::Keystroke::parse("space").unwrap();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        // A control is pressed when the key comes up again.
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        assert_eq!(chosen(cx), [id]);
+        click(cx, row);
+        assert!(chosen(cx).is_empty());
+        click(cx, row);
+        // It goes and another one comes, before it in the list.
+        edit(cx, &|s| {
+            let mut other = s.peers[0].clone();
+            other.peer.id = DeviceId([3; 32]);
+            other.peer.name = "Attic PC".into();
+            s.peers.insert(0, other);
+            s.peers[1].session = None;
+        });
+        // Asked for again, the form keeps what is in it.
+        tray(cx);
+        assert_eq!(chosen(cx), [id]);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(lines(&sent), [format!("context save-with {id} Writing")]);
+        let button = view.read_with(cx, |v, _| v.save_focus.clone());
+        cx.update(|window, _| assert!(button.is_focused(window)));
+
+        let report = |byte: u8, name: &str| {
+            Some(ContextReport {
+                id: ContextId([byte; 16]),
+                name: name.into(),
+                op: ContextAction::Save,
+                devices: Vec::new(),
+            })
+        };
+        let shown = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.context.clone());
+        // Someone else's save first, then the one of this window, then another.
+        edit(cx, &|s| s.context_report = report(1, "Console"));
+        assert_eq!(shown(cx), None);
+        edit(cx, &|s| s.context_report = report(2, "Writing"));
+        let ours = Some(ContextId([2; 16]).to_string());
+        assert_eq!(shown(cx), ours);
+        edit(cx, &|s| s.context_report = report(3, "Writing"));
+        assert_eq!(shown(cx), ours);
+
+        // Escape leaves it from anywhere in the form, with nothing sent.
+        click(cx, "context-save-open");
+        assert!(chosen(cx).is_empty());
+        click(cx, row_of("save-member-", DeviceId([3; 32])));
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("save-setup").is_none());
+        cx.update(|window, _| assert!(button.is_focused(window)));
+        assert!(lines(&sent).is_empty());
+    }
+
+    fn row_of(prefix: &str, id: DeviceId) -> &'static str {
+        format!("{prefix}{id}").leak()
     }
 }

@@ -627,6 +627,8 @@ Saved setups.
 Save and switch setups.
 
 - `context save <name>`: Saves how everything is set up now. Every connected device that allows `contexts` saves its own part.
+- `context save-here <name>`: The same for this device alone: no other one is asked, now or by a switch.
+- `context save-with <device>[,<device>...] <name>`: The same for this device and these. One that refuses or is offline stays in the context, and an `update` fills its part later.
 - `context switch <context>`: Puts every device back into it.
 - `context update <context>`: Saves the setup of now into it.
 - `context rename <context> <name>`: Gives it another name.

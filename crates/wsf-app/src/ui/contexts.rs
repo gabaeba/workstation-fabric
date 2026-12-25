@@ -2,7 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, Context, Div, FontWeight, Role, SharedString, Window, div, prelude::*};
+use gpui::{
+    AnyElement, Context, Div, FontWeight, KeyDownEvent, Role, SharedString, Stateful, Toggled,
+    Window, div, prelude::*,
+};
 use wsf_core::audio::AudioSource;
 use wsf_core::context::Difference;
 use wsf_core::control::{ContextInfo, PeerInfo, Snapshot};
@@ -46,37 +49,30 @@ impl MainWindow {
         let os = std::env::consts::OS;
         let kind = model::device_kind(os);
 
-        let save = ui.action(
-            "context-save-open",
-            Icon::Plus,
-            tr!("Save current setup"),
-            Kind::Normal,
-        );
+        let busy = busy.map(|text| ui.banner("context-busy", text, None, false));
+        if self.is_saving() {
+            let detail = tr!("Save what you use now. You can switch back to it later.");
+            return div()
+                .child(ui.header(tr!("Contexts"), Some(detail.into()), None))
+                .children(busy)
+                .child(self.save_form(ui, &s, off, window, cx))
+                .into_any_element();
+        }
+        let save = ui
+            .action(
+                "context-save-open",
+                Icon::Plus,
+                tr!("Save current setup"),
+                Kind::Normal,
+            )
+            .debug_selector(|| "context-save-open".into())
+            .track_focus(&self.save_focus.clone().tab_stop(!ui.modal));
         let save = match off {
             Some(why) => ui.off(save, why),
             None => {
                 save.on_click(cx.listener(|this, _, _, cx| this.open_name(NameFor::Save, "", cx)))
             }
         };
-        let saving = matches!(
-            self.name.as_ref(),
-            Some(n) if n.name_for == EditFor::Line(NameFor::Save)
-        );
-        let save_row = saving.then(|| {
-            let note = tr!(
-                "Saves this {kind}'s setup and asks every connected device to save its own.",
-                kind
-            );
-            ui.card()
-                .p(px(16.))
-                .mb(px(14.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(self.name_row(ui, "context-save", tr!("Save"), off.is_none(), window, cx))
-                .child(ui.muted("context-save-note", note))
-        });
-        let busy = busy.map(|text| ui.banner("context-busy", text, None, false));
 
         // The last operation is shown with its context, or alone if that is gone.
         let chosen = model::chosen_context(&s, self.context.as_deref());
@@ -102,11 +98,191 @@ impl MainWindow {
         };
         div()
             .child(ui.header(tr!("Contexts"), None, [save.into_any_element()]))
-            .children(save_row)
             .children(busy)
             .child(page)
             .children(alone)
             .into_any_element()
+    }
+
+    /// "Save current setup": a name, what this device saves, and the devices that
+    /// save their own setups with it. It takes the place of the contexts.
+    fn save_form(
+        &self,
+        ui: &Ui,
+        s: &Snapshot,
+        off: Option<&'static str>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = ui.t;
+        let os = std::env::consts::OS;
+        let kind = model::device_kind(os);
+        let form = model::save_form(s, &self.members, os);
+        let field = self.name.as_ref().map(|edit| {
+            let field = self.name_field(ui, "context-save", edit, window, cx);
+            let error = edit.error.map(|why| {
+                ui.text("context-save-error", why)
+                    .mt(px(6.))
+                    .text_size(ui.size(Type::Small))
+                    .text_color(t.bad)
+            });
+            div()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(div().flex_none().text_color(t.muted).child(tr!("Name")))
+                        .child(field.flex_1()),
+                )
+                .children(error)
+        });
+        let here = match &form {
+            Some(form) => {
+                let title = format!("{} · {}", s.device.name, tr!("This {kind}", kind));
+                ui.item(true)
+                    .child(ui.tile(Icon::Display, true))
+                    .child(ui.words("save-here", title, form.here.clone(), Tone::Muted))
+                    .child(ui.chip("save-here-chip", tr!("Included")))
+            }
+            None => div().py(px(12.)).child(ui.muted(
+                "context-save-note",
+                tr!(
+                    "Saves this {kind}'s setup and asks every connected device to save its own.",
+                    kind
+                ),
+            )),
+        };
+        let here_label = form
+            .is_some()
+            .then(|| ui.label("save-here-label", tr!("What this {kind} saves", kind)));
+        let others = form.as_ref().map(|form| {
+            let rows = form.members.iter().enumerate();
+            div()
+                .border_t_1()
+                .border_color(t.line)
+                .child(ui.label(
+                    "save-members-label",
+                    tr!("Also save and switch their own setups"),
+                ))
+                .children(rows.map(|(i, row)| self.member(ui, i == 0, row, cx)))
+                .when(form.members.is_empty(), |d| {
+                    d.child(
+                        ui.muted("save-members-none", tr!("No other computer is connected."))
+                            .pb(px(12.)),
+                    )
+                })
+                .children(form.note.clone().map(|note| {
+                    ui.text("save-members-note", note)
+                        .px(px(16.))
+                        .py(px(12.))
+                        .mb(px(14.))
+                        .rounded(ui.radius())
+                        .bg(t.accent_soft)
+                }))
+        });
+        let count = form.map(|form| {
+            ui.words(
+                "save-count",
+                form.count,
+                tr!("Other computers can decline. Camera use is never saved."),
+                Tone::Muted,
+            )
+        });
+        let send = ui
+            .button("save-setup", tr!("Save setup"), Kind::Primary)
+            .debug_selector(|| "save-setup".into());
+        let send = match off {
+            Some(why) => ui.off(send, why),
+            None => send.on_click(cx.listener(|this, _, window, cx| this.submit_name(window, cx))),
+        };
+        let cancel = ui
+            .button("save-cancel", tr!("Cancel"), Kind::Normal)
+            .debug_selector(|| "save-cancel".into())
+            .on_click(cx.listener(|this, _, window, cx| this.close_name(window, cx)));
+        ui.group()
+            .id("save-form")
+            .role(Role::Form)
+            .aria_label(tr!("Save current setup"))
+            .border_color(t.link)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close_name(window, cx);
+                }
+            }))
+            .child(
+                ui.heading("save-title", tr!("Save current setup"), 2)
+                    .py(ui.pad(10.)),
+            )
+            .children(field)
+            .children(here_label)
+            .child(here)
+            .children(others)
+            .child(
+                ui.item(false)
+                    .children(count)
+                    .child(buttons().child(cancel).child(send)),
+            )
+    }
+
+    /// A device that can save with this one: the whole row is its checkbox.
+    fn member(
+        &self,
+        ui: &Ui,
+        first: bool,
+        row: &model::MemberRow,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = ui.t;
+        let id = row.id;
+        let state: SharedString = row.full.clone().unwrap_or(row.detail.clone()).into();
+        let key = format!("save-member-{id}");
+        let tick = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(20.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(if row.on { t.accent } else { t.muted })
+            .when(row.on, |d| {
+                d.bg(t.accent).child(ui.icon(Icon::Check, 15., t.accent_fg))
+            });
+        let tone = match row.connected {
+            true => Tone::Muted,
+            false => Tone::Warn,
+        };
+        ui.item(first)
+            .id(eid(key.clone()))
+            .debug_selector(|| key.clone())
+            .role(Role::CheckBox)
+            .aria_label(SharedString::from(row.name.clone()))
+            .aria_description(state.clone())
+            .aria_toggled(match row.on {
+                true => Toggled::True,
+                false => Toggled::False,
+            })
+            .focusable()
+            .tab_stop(!ui.modal)
+            .focus_visible(ui.ring())
+            .child(ui.tile(device_icon(&row.name), false))
+            .child(ui.words(&key, row.name.clone(), state, tone))
+            .child(tick)
+            .map(|d| match row.full.is_some() {
+                true => d.opacity(0.5).cursor_default(),
+                false => d
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.members.contains(&id) {
+                            this.members.push(id);
+                        } else {
+                            this.members.retain(|m| *m != id);
+                        }
+                        cx.notify();
+                    })),
+            })
     }
 
     /// The contexts beside each other, or as a list of many or long names, and

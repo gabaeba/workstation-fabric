@@ -557,32 +557,22 @@ pub static TOPICS: [Topic; 12] = [
         about: msg!("Save where everything is as a context, such as Work or Gaming."),
         steps: &[
             Step {
-                at: msg!("Every computer"),
-                text: msg!(
-                    "Under Devices, open all permissions and turn on “May switch contexts \
-                       here”."
-                ),
-                picture: |ui| {
-                    let on = here(ui, switch(ui));
-                    let title = tr!("May switch contexts here");
-                    all_permissions(ui, row(ui, Icon::Layers, false, title, "", on))
-                },
-                page: Some(Page::Devices),
-            },
-            Step {
                 at: msg!("Any computer"),
                 text: msg!(
                     "Set up screens and sound as you like them. Under Contexts, click “Save \
-                       current setup”."
+                       current setup”, type a name and click “Save setup”. Only this computer \
+                       saves, unless you select others."
                 ),
                 picture: |ui| {
-                    let label = tr!("Save current setup");
-                    clicks(ui, [button(ui, Kind::Normal, Some(Icon::Plus), label)])
+                    let open = tr!("Save current setup");
+                    let open = button(ui, Kind::Normal, Some(Icon::Plus), open);
+                    let save = button(ui, Kind::Primary, None, tr!("Save setup"));
+                    clicks(ui, [open, save])
                 },
                 page: Some(Page::Contexts),
             },
             Step {
-                at: msg!("Any computer"),
+                at: msg!("The same computer"),
                 text: msg!(
                     "Choose a setup to see what it would change here. Click “Switch to Work” to go \
                        back to it."
@@ -594,6 +584,20 @@ pub static TOPICS: [Topic; 12] = [
                     sheet(ui).child(row(ui, Icon::Layers, false, tr!("Work"), detail, switch))
                 },
                 page: Some(Page::Contexts),
+            },
+            Step {
+                at: msg!("Another computer"),
+                text: msg!(
+                    "Only if it should switch its own setup too: under Devices, open all \
+                       permissions and turn on “May switch contexts here”. Then select it when \
+                       you save. To show its screen here, “View screens” is enough."
+                ),
+                picture: |ui| {
+                    let on = here(ui, switch(ui));
+                    let title = tr!("May switch contexts here");
+                    all_permissions(ui, row(ui, Icon::Layers, false, title, "", on))
+                },
+                page: Some(Page::Devices),
             },
         ],
         stuck: &[

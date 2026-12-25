@@ -43,6 +43,9 @@ pub struct ContextStatus {
     pub plan: ContextPlan,
 }
 
+/// The devices a new context names: with this one, at most the limit.
+const MAX_OTHERS: usize = MAX_CONTEXT_DEVICES - 1;
+
 /// Paired peers' names, to describe items.
 fn names(st: &State) -> Vec<(DeviceId, String)> {
     st.trust
@@ -148,6 +151,56 @@ impl Node {
     /// Saves this device's setup as a new context named `name`, naming every
     /// peer connected now, and asks each to save its own.
     pub async fn save_context(&self, name: &str) -> Result<ContextReport> {
+        self.save_new(name, |st| {
+            let mut devices: Vec<DeviceId> = st.sessions.keys().copied().collect();
+            devices.sort();
+            devices.truncate(MAX_OTHERS);
+            Ok(devices)
+        })
+        .await
+    }
+
+    /// Saves this device's setup as a new context named `name` that names
+    /// exactly `devices`, and asks those to save their own; with none, only this
+    /// device saves. One that is not connected stays named, so that an update
+    /// fills its part later. Nothing is saved unless all of them are paired.
+    pub async fn save_context_with(
+        &self,
+        name: &str,
+        devices: &[DeviceId],
+    ) -> Result<ContextReport> {
+        let me = self.id();
+        self.save_new(name, |st| {
+            if devices.len() > MAX_OTHERS {
+                return Err(Error::Config(format!(
+                    "a context has at most {MAX_CONTEXT_DEVICES} devices, this one included"
+                )));
+            }
+            for (i, device) in devices.iter().enumerate() {
+                if *device == me {
+                    return Err(Error::Config(
+                        "this device always saves; name only others".into(),
+                    ));
+                }
+                if devices[..i].contains(device) {
+                    return Err(Error::Config(format!("{} is named twice", device.short())));
+                }
+                if !st.trust.contains(*device) {
+                    return Err(Error::UnknownDevice(device.to_string()));
+                }
+            }
+            Ok(devices.to_vec())
+        })
+        .await
+    }
+
+    /// Saves a new context of the devices that `choose` gives, at the moment it
+    /// is saved.
+    async fn save_new(
+        &self,
+        name: &str,
+        choose: impl FnOnce(&State) -> Result<Vec<DeviceId>>,
+    ) -> Result<ContextReport> {
         let inner = &self.inner;
         let name = local_name(name)?;
         let (context, item) = {
@@ -163,10 +216,7 @@ impl Node {
                     "this device has {MAX_CONTEXTS} contexts already"
                 )));
             }
-            let mut devices: Vec<DeviceId> = st.sessions.keys().copied().collect();
-            devices.sort();
-            // With this device, at most the limit.
-            devices.truncate(MAX_CONTEXT_DEVICES - 1);
+            let devices = choose(&st)?;
             let context = Context {
                 id: ContextId(random()),
                 name,

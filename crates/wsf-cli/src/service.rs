@@ -415,6 +415,7 @@ impl Service {
                 .collect(),
             context_report: contexts.report,
             context_busy: contexts.busy,
+            context_save_with: true,
             desktop: node.desktop(),
             monitors,
             monitors_at,

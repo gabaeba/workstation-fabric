@@ -578,6 +578,17 @@ fn two_nodes_pair_ping_restart_unpair() {
     a.send("keymap");
     a.expect(&format!("{b_short} beta 3 keys changed, fkeys plain"));
 
+    // Only this device, then named with it; the names have several words.
+    a.send("context save-here On my own");
+    a.expect("saving context On my own");
+    a.expect("context On my own: this device: saved this device's setup: 1 key map");
+    a.send("context show On my own");
+    a.expect("devices: none besides this one");
+    a.send(&format!("context save-with {b_short} Both of us"));
+    a.expect("context Both of us: beta: not allowed;");
+    a.send("context show Both of us");
+    a.expect(&format!("devices: {b_short} beta"));
+
     // A context with a device that does not allow contexts.
     a.send("context save Desk setup");
     a.expect("context Desk setup: this device: saved this device's setup: 1 key map");

@@ -249,15 +249,17 @@ The app speaks nine languages (D91) and its pages use the whole window (D90).
 | The Windows setup in nine languages | Built, not run | `xtask installers` with cargo-packager 0.11.8 on the test PC. The project's own German, Russian and Portuguese messages were read back from a small NSIS program |
 | The questions of macOS in nine languages | Unit-tested | The files in the archive's bundle and in cargo-packager's configuration; no Mac has shown one |
 
-## A preview of contexts (2026-12-24)
+## A preview of contexts, and who saves (2026-12-24)
 
-The Contexts page shows what a switch does, and one volume can be kept (D92).
+The Contexts page shows what a switch does, and one volume can be kept (D92). A save asks
+only the chosen devices (D93).
 
 | Item | Status | Evidence |
 |---|---|---|
 | What a switch would change, as values | Done in simulation | `tests/contexts.rs`: looking at the contexts leaves `layout.json` and `contexts.json` as they are and calls the fake desktop adapter for nothing; the switch then leaves no difference. Unit test: several steps about one sound or monitor are one difference, with both values |
 | Keeping a volume | Done in simulation | `tests/contexts.rs`: read back from the file, one volume changed and nothing else, another difference stays, the peer is not asked; another saved or current volume, destination, sound or peer and a context that is not active are refused with the file unchanged. The console test with two `wsf` processes and the test tone keeps a volume with both forms of the command |
 | The page | Tested in simulation | Model tests of the rows, the drawing's setup, a refused display, a monitor that is not connected, the actions without a difference and the result per device. GPUI tests: choosing sends nothing, the buttons go to the chosen context when the order changes, a deleted one closes what was open about it, a second click on Keep sends nothing, and the drawing stays in its card from 460 to 1100 px. Drawn offscreen in WSL2, light and dark, at four sizes, in German and with marked texts. The window was not opened |
+| Who saves | Done in simulation | `tests/contexts.rs` with three nodes: saved here alone, nobody else has a part or is named, although the setup places one of them; with one chosen, two parts and the third node never named; a list with a stranger, a repeat, this device or 16 others saves nothing; a refusal and a device that left stay members, and an update after the permission fills the part. The console test saves both ways with names of several words. Model test of the form, its line and the most that can be chosen; GPUI test with a device that leaves and one that comes while the form is open, Space on a row, Escape, and the saved context shown after its own report only |
 | On a computer with a second one connected | Not tried | - |
 
 ## The Windows programs without the Visual C++ runtime (2026-12-22)

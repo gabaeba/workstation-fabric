@@ -848,7 +848,7 @@ fn context_name(node: &Node, id: ContextId) -> String {
     found.map_or_else(|| id.short(), |c| c.context.name)
 }
 
-const CONTEXT_USAGE: &str = "usage: context save <name> | update <ctx> | switch <ctx> | rename <ctx> <name> | delete <ctx> | show <ctx> | <ctx> clipboard <device> on|off | <ctx> forget <device> | <ctx> keep <device> [audio|microphone] [<to> <saved> <now>] | <ctx> launch <program> [args...] | <ctx> place <program> on <n> [full|left|right] | <ctx> input <monitor> <input> | <ctx> quiet on|off | <ctx> remove <n>";
+const CONTEXT_USAGE: &str = "usage: context save <name> | save-here <name> | save-with <device>[,<device>...] <name> | update <ctx> | switch <ctx> | rename <ctx> <name> | delete <ctx> | show <ctx> | <ctx> clipboard <device> on|off | <ctx> forget <device> | <ctx> keep <device> [audio|microphone] [<to> <saved> <now>] | <ctx> launch <program> [args...] | <ctx> place <program> on <n> [full|left|right] | <ctx> input <monitor> <input> | <ctx> quiet on|off | <ctx> remove <n>";
 
 /// `context ...`
 async fn context(out: &mut String, svc: &Service, args: &[&str]) -> Result<Option<Ending>> {
@@ -861,6 +861,14 @@ async fn context(out: &mut String, svc: &Service, args: &[&str]) -> Result<Optio
             return Ok(spawn_context(svc, move |svc| async move {
                 svc.node.save_context(&name).await
             }));
+        }
+        ["save-here", name @ ..] if !name.is_empty() => {
+            return Ok(save_with(out, svc, &name.join(" "), Vec::new()));
+        }
+        ["save-with", devices, name @ ..] if !name.is_empty() => {
+            let devices: Result<Vec<DeviceId>, _> =
+                devices.split(',').map(|d| node.resolve(d)).collect();
+            return Ok(save_with(out, svc, &name.join(" "), devices?));
         }
         ["update", ctx @ ..] if !ctx.is_empty() => {
             let id = resolve(ctx)?;
@@ -922,6 +930,20 @@ async fn context(out: &mut String, svc: &Service, args: &[&str]) -> Result<Optio
         }
     }
     Ok(None)
+}
+
+/// `context save-here <name>` and `context save-with <devices> <name>`.
+fn save_with(
+    out: &mut String,
+    svc: &Service,
+    name: &str,
+    devices: Vec<DeviceId>,
+) -> Option<Ending> {
+    let name = name.to_string();
+    say!(out, "saving context {name}");
+    spawn_context(svc, move |svc| async move {
+        svc.node.save_context_with(&name, &devices).await
+    })
 }
 
 /// `context <ctx> keep <device> [audio|microphone] [<to> <saved> <now>]`: the

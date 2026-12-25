@@ -263,6 +263,7 @@ mod linux {
             contexts: contexts(mac, linux),
             context_report: None,
             context_busy: false,
+            context_save_with: true,
             // As on GNOME: no window placement. Monitors found once.
             desktop: DesktopAbilities {
                 launch: None,
@@ -720,7 +721,41 @@ mod linux {
             many.contexts.push(saved(&context, &now, Some(&work)));
         }
 
+        // "Save current setup" with a second computer connected, a chosen one that
+        // went away, and nobody there; then what a save did.
+        let mut save = base.clone();
+        save.peers[1].session = save.peers[0].session.clone();
+        if let Some(session) = &mut save.peers[1].session {
+            session.platform = "linux/x86_64".into();
+        }
+        let mut alone = base.clone();
+        alone.peers.iter_mut().for_each(|p| p.session = None);
+        let mut saved_with = save.clone();
+        let writing = context(LONG, "Writing", &[linux], setup_now(mac));
+        saved_with
+            .contexts
+            .push(saved(&writing, &setup_now(mac), Some(&work)));
+        saved_with.context_report = report(
+            LONG,
+            "Writing",
+            vec![
+                device_report(
+                    this,
+                    "Desktop PC",
+                    done(&[(
+                        "saved this device's setup: 1 placement, 1 display, 1 sound",
+                        None,
+                    )]),
+                ),
+                device_report(linux, "Linux workstation", DeviceOutcome::NotAllowed),
+            ],
+        );
+        if let Some(report) = &mut saved_with.context_report {
+            report.op = ContextAction::Save;
+        }
+
         let mut older = base.clone();
+        older.context_save_with = false;
         older.contexts.iter_mut().for_each(|c| c.plan = None);
         let mut long_name = base.clone();
         long_name.contexts[1].name = long.into();
@@ -734,7 +769,16 @@ mod linux {
             ("switched", switched, |_| {}),
             ("list", many, |view| view.choose_context(LONG)),
             ("name", long_name, |view| view.choose_context(GAMING)),
-            ("older", older, |_| {}),
+            ("older", older.clone(), |_| {}),
+            ("save", save, |view| {
+                view.open_save("Writing", &[DeviceId([0xbb; 32])])
+            }),
+            ("save-away", base.clone(), |view| {
+                view.open_save("", &[DeviceId([0xbb; 32])])
+            }),
+            ("save-alone", alone, |view| view.open_save("", &[])),
+            ("save-older", older, |view| view.open_save("", &[])),
+            ("saved", saved_with, |view| view.choose_context(LONG)),
         ]
     }
 
@@ -1298,8 +1342,7 @@ estimated: network one way 1.4 ms (half the round trip), capture to presented 12
                 1300.,
                 &path,
             );
-            // The whole Contexts page with "Work" unfolded, and with the save
-            // field open as the tray's "Save current setup…" opens it.
+            // The whole Contexts page with "Work" unfolded.
             let path = dir.join(format!("contexts-full-{theme}.png"));
             render_with(
                 &mut cx,
@@ -1312,16 +1355,6 @@ estimated: network one way 1.4 ms (half the round trip), capture to presented 12
                 &path,
             );
             more(&mut cx, &dir, dark);
-            let path = dir.join(format!("contexts-save-{theme}.png"));
-            render(
-                &mut cx,
-                fixture(false),
-                Page::Contexts,
-                dark,
-                |s| s.save_context = true,
-                720.,
-                &path,
-            );
             // "Switch a monitor's input…" with the monitors found.
             let path = dir.join(format!("contexts-input-{theme}.png"));
             render_with(
