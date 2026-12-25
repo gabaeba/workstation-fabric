@@ -35,6 +35,10 @@ const STATS_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const STEADY: Duration = Duration::from_secs(10);
 /// Frames waiting for the play thread.
 const PLAY_QUEUE: usize = 32;
+/// How much longer a viewer listens before it takes a silence for the end: if
+/// this computer stood still, what arrived meanwhile is still on its way to the
+/// task when its timer fires.
+const SECOND_THOUGHT: Duration = Duration::from_millis(250);
 /// Shorter waits sleep: more precise than a condition variable on Windows.
 const SHORT_WAIT: Duration = Duration::from_millis(2);
 /// Plenty for one person in front of a camera at 1080p.
@@ -966,6 +970,8 @@ async fn show(
     });
     let mut projected = false;
     let mut last_heard = Duration::ZERO;
+    // The silence was long enough once already.
+    let mut doubted = false;
     let end = loop {
         let due = lock(&viewing.receiver).deadline(start.elapsed());
         let due = due.min(last_heard + t.display_silence);
@@ -1007,19 +1013,26 @@ async fn show(
             datagram = media.read_datagram() => match datagram {
                 Ok(datagram) => {
                     let now = start.elapsed();
-                    last_heard = now;
+                    (last_heard, doubted) = (now, false);
                     if let Err(e) = lock(&viewing.receiver).datagram(now, &datagram) {
                         debug!(peer = %peer.short(), "dropping media datagram: {e}");
                     }
                 }
                 Err(e) => break ViewEnd::MediaLost(e.into()),
             },
-            () = tokio::time::sleep_until((start + due).into()) => {}
+            // Only here: a datagram that waited would have come first.
+            () = tokio::time::sleep_until((start + due).into()) => {
+                let now = start.elapsed();
+                if now >= last_heard + t.display_silence {
+                    if doubted {
+                        break ViewEnd::Other("no more data from the peer".into());
+                    }
+                    doubted = true;
+                    last_heard = now + SECOND_THOUGHT - t.display_silence;
+                }
+            }
         }
         let now = start.elapsed();
-        if now >= last_heard + t.display_silence {
-            break ViewEnd::Other("no more data from the peer".into());
-        }
         let mut arrived = false;
         let feedback = {
             let mut receiver = lock(&viewing.receiver);

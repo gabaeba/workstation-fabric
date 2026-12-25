@@ -375,7 +375,7 @@ its screens. Datagrams that fail to decode are dropped.
 | Timer | Default | Meaning |
 |---|---|---|
 | Input keepalive | 100 ms | Each side sends `Keepalive` when nothing else went out on the input stream for this long |
-| Input silence | 500 ms | Each side ends the episode when nothing arrived on the input stream for this long |
+| Input silence | 500 ms | Each side ends the episode when nothing arrived on the input stream for this long, counted in its own keepalive ticks: a computer that stood still does not take its pause for the peer's silence |
 | Suppression lease | 750 ms | Local capture swallows input only until the lease expires; the controller renews it every keepalive tick. The emergency hotkey latches it off until the next episode; a refused renewal ends the episode |
 
 All three are in `Timeouts`; Wi-Fi may need longer values. Pointer
@@ -587,7 +587,7 @@ screens make it ask at once.
 |---|---|---|
 | Display open | 30 s | The viewer waits this long for the answer to a request |
 | Handshake | 5 s | The media connection must arrive this long after `Accepted` |
-| Display silence | 3 s | The viewer ends the stream when no media datagram arrives for this long |
+| Display silence | 3 s | The viewer ends the stream when no media datagram arrives for this long, and none in the 250 ms after it noticed: after the viewer itself stood still, what arrived meanwhile is read first |
 
 ### Media datagrams (source to viewer)
 

@@ -137,6 +137,9 @@ impl Renderer {
         let ring = &self.ring.ring;
         let channels = usize::from(format.channels);
         if wanted != self.key {
+            // The callback leaves the ring alone until it holds the new format
+            // and the mixer has filled it.
+            self.ring.ready.store(0, Ordering::Release);
             // As much silence in the new format replaces what the ring held, so
             // the mixer goes on from the time it rendered up to. Rendering a
             // whole ring anew would ask for frames that have not arrived yet,
@@ -356,6 +359,37 @@ mod tests {
         assert!((7..=8).contains(&gaps), "{gaps}");
         run(&mut source, &mut renderer, STEREO, (1100, 500), Via::Ring);
         assert_eq!(renderer.ring.gaps(), gaps);
+    }
+
+    /// While the thread fills the ring in the new format, a callback that still
+    /// asks in the old one gets silence and takes nothing out of the ring.
+    #[test]
+    fn a_ring_between_two_formats_is_left_alone() {
+        let source = Source::new();
+        let mut renderer = Renderer::new(Arc::default());
+        let ring = renderer.ring.clone();
+        let mut out = vec![1.0; 960];
+        ring.play(STEREO, &mut out);
+        renderer.refill(Duration::ZERO, &source.mixer);
+        let mono = AudioFormat {
+            rate: 44_100,
+            channels: 1,
+        };
+        ring.play(mono, &mut vec![1.0; 4410]);
+        // The thread waits for the mixer once the silence that replaces the
+        // 30 ms of stereo is in.
+        let silence = 1323;
+        let mixing = source.mixer.lock().unwrap();
+        std::thread::scope(|threads| {
+            threads.spawn(|| renderer.refill(MS, &source.mixer));
+            while ring.ring.len() != silence {
+                std::thread::yield_now();
+            }
+            ring.play(STEREO, &mut out);
+            assert_eq!((ring.ring.len(), ring.gaps()), (silence, 0));
+            assert!(out.iter().all(|s| *s == 0.0));
+            drop(mixing);
+        });
     }
 
     /// A device that changes its format hears nothing of what the ring held

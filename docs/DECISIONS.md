@@ -3561,3 +3561,19 @@ Rejected: a pause for a time, which ends while the pointer is somewhere near the
 each edge, since a side that never leads out is "Nowhere"; a shortcut, which would be one more
 combination taken from every app; crossing on the first push after a resume, simpler by one
 state, which takes the pointer from someone who left it at the edge.
+
+## D97. Choices in the repairs after the bug hunt of 2026-12-24 (2026-12-25)
+
+An audit of `019650f` proved 35 bugs and 3 unsteady tests. Most had one obvious repair.
+Where there was a choice:
+
+1. **A silence is the peer's, not one's own.** Reading what waits before looking at the
+   clock was not enough: after the whole process stood still, the timer fires before the
+   datagrams of that time reach the task. So the input stream counts its own keepalive
+   ticks without a word, and a viewer listens 250 ms longer once the 3 s have passed. A
+   dead network is noticed as before on the input stream, and 250 ms later for a display.
+   Rejected: reading the queue strictly before the timer on the input stream, since a peer
+   that floods it could then keep the suppression lease from being renewed.
+2. **A viewer that is always late shows a picture for every 50 ms of the stream.** Bounded by
+   the stream's clock and not by a number of frames, so that it is 20 pictures a second
+   at any refresh rate, and a burst after a pause is still caught up with.

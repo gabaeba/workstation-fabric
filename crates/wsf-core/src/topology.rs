@@ -431,7 +431,7 @@ impl KvmController {
             return Vec::new();
         };
         let park = center(&parking);
-        let (dx, dy) = (x - park.0, y - park.1);
+        let (dx, dy) = (x.saturating_sub(park.0), y.saturating_sub(park.1));
         if (dx, dy) == (0, 0) {
             return Vec::new();
         }
@@ -664,8 +664,10 @@ fn nearest(screens: &[ScreenInfo], x: i32, y: i32) -> Option<(i32, i32)> {
         .iter()
         .map(|s| (x.clamp(s.x, s.right() - 1), y.clamp(s.y, s.bottom() - 1)))
         .min_by_key(|&(cx, cy)| {
-            let (dx, dy) = (i64::from(cx - x), i64::from(cy - y));
-            dx * dx + dy * dy
+            // A peer may send any `i32`: neither the distance nor its square
+            // fits a narrower type.
+            let square = |d: u32| u128::from(d).pow(2);
+            square(cx.abs_diff(x)) + square(cy.abs_diff(y))
         })
 }
 
@@ -790,6 +792,39 @@ mod tests {
         assert_eq!(peer, PEER);
         k.accepted(PEER);
         at
+    }
+
+    /// A peer may send any coordinates: the nearest monitor is found for them
+    /// too, the first one of those equally near, and nothing overflows.
+    #[test]
+    fn far_away_points_go_to_the_nearest_screen() {
+        let (min, max) = (i32::MIN, i32::MAX);
+        for (at, nearest) in [
+            ((min + 648, 0), (0, 0)),
+            ((min, min), (0, 0)),
+            ((max, min), (4479, -180)),
+            ((max, max), (4479, 1259)),
+            ((min, max), (0, 1079)),
+        ] {
+            assert_eq!(clamp_to_screens(&local(), at.0, at.1), nearest, "{at:?}");
+        }
+        let stacked = [
+            screen(0, 0, 100, 100, 1000, true),
+            screen(0, 200, 100, 100, 1000, false),
+        ];
+        // As far from the one as from the other.
+        let between = (99 + 200) / 2;
+        assert_eq!(clamp_to_screens(&stacked, 5, between), (5, 99));
+        assert_eq!(clamp_to_screens(&stacked, 5, between + 1), (5, 200));
+        // The parked cursor thrown to the end of the range is parked again.
+        let mut k = controller(Side::Right);
+        k.set_local_screens(vec![screen(-1920, 0, 1920, 1080, 1000, true)]);
+        assert!(motion(&mut k, -500, 500, false).is_empty());
+        cross(&mut k, -1, 500);
+        assert_eq!(
+            motion(&mut k, max, 540, true),
+            vec![Action::Warp { x: -960, y: 540 }]
+        );
     }
 
     #[test]

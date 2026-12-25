@@ -285,6 +285,18 @@ Left to check by hand:
   resume the desktop does not ask for permission again, and the first push comes back.
 - Hyprland, sway and Xfce: the same.
 
+## Repairs after the bug hunt (2026-12-25)
+
+An audit on 2026-12-24 proved 35 bugs and 3 unsteady tests, on Windows and with the parts
+of the Linux code that every OS compiles. Each repair has a test that failed before it. Choices are
+in D97.
+
+| Area | Status | Evidence |
+|---|---|---|
+| Frame numbers and pointer positions from a peer, sound formats | Done in simulation | Unit tests in `audio::jitter`, `topology` and `audio::play`, which failed in debug and release builds |
+| A viewer that is always late | Done in simulation | Unit test of `video::play`; all of `tests/display.rs` with 20 ms added to every frame, in debug and release builds |
+| A computer that stands still | Done in simulation | `a_stall_of_the_viewer_is_no_silence_of_the_source` and `a_stall_of_the_computer_is_no_silence_of_the_peer`, which stop both nodes for longer than the silence |
+
 ## The Windows programs without the Visual C++ runtime (2026-12-22)
 
 On Windows 11 (26100.1742) in a virtual machine without `VCRUNTIME140.dll`, `wsf.exe`

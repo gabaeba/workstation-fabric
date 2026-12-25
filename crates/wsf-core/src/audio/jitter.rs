@@ -133,10 +133,12 @@ impl JitterBuffer {
     /// datagram carries it.
     pub fn arrive(&mut self, now: Duration, seq: u32, current: &[u8], previous: Option<&[u8]>) {
         let now = now.as_secs_f64();
-        let ext = self.unwrap(seq);
-        let raw = now - seconds(ext as i64 - self.origin as i64);
+        let mut ext = self.unwrap(seq);
+        let mut raw = now - seconds(ext as i64 - self.origin as i64);
         let late = self.next.is_some_and(|next| ext < next);
-        let ahead = self.highest.is_some_and(|h| ext > h + MAX_HELD as u64);
+        let ahead = self
+            .highest
+            .is_some_and(|h| ext > h.saturating_add(MAX_HELD as u64));
         if late || ahead {
             if self.run.len() + 1 < LATE_RUN {
                 self.run.push((now, raw));
@@ -147,7 +149,7 @@ impl JitterBuffer {
                 *counter = counter.saturating_add(1);
                 return;
             }
-            self.restart(now);
+            (ext, raw) = self.restart(now, seq, ext);
         } else {
             // A short run: its late frames tell how late the network gets.
             let base = self.base;
@@ -173,8 +175,10 @@ impl JitterBuffer {
             self.retargeted = Some(now);
         }
         self.insert(ext, current, true);
-        if let Some(previous) = previous {
-            self.insert(ext - 1, previous, false);
+        if let Some(previous) = previous
+            && let Some(before) = ext.checked_sub(1)
+        {
+            self.insert(before, previous, false);
         }
         while self.frames.len() > MAX_HELD {
             if let Some((dropped, _)) = self.frames.pop_first() {
@@ -201,15 +205,22 @@ impl JitterBuffer {
     /// Starts again from the run of frames out of line: the frames held and
     /// the arrivals before it are forgotten, the run's arrivals set the
     /// timing, and playing starts once a frame waited for the target. The
-    /// target and the counters stay. Frame numbers go on from the run's.
-    fn restart(&mut self, now: f64) {
+    /// target and the counters stay. The frame that ends the run, `seq` on the
+    /// wire and `ext` until now, is the first one again: numbers are unwrapped
+    /// from it, so a peer whose numbers keep jumping cannot walk them to either
+    /// end of `u64`. Returns its new number and its arrival minus send time.
+    fn restart(&mut self, now: f64, seq: u32, ext: u64) -> (u64, f64) {
         self.frames.clear();
         self.arrivals.clear();
-        self.arrivals.extend(self.run.drain(..));
+        // The run was timed from the old origin.
+        let moved = seconds(ext as i64 - self.origin as i64);
+        self.arrivals
+            .extend(self.run.drain(..).map(|(at, raw)| (at, raw + moved)));
         self.base = self.arrivals.iter().map(|a| a.1).fold(f64::MAX, f64::min);
         (self.highest, self.next) = (None, None);
         // The target stays until 100 ms of new arrivals can say better.
         self.retargeted = Some(now);
+        (self.unwrap(seq), now)
     }
 
     fn insert(&mut self, ext: u64, packet: &[u8], current: bool) {
@@ -390,6 +401,53 @@ mod tests {
         assert_eq!(played, [1, 2, 3, 4, 5].map(Some));
         let stats = buffer.stats();
         assert_eq!((stats.dropped, stats.late, stats.concealed), (1, 0, 0));
+    }
+
+    /// A peer whose numbers jump back by half their range again and again walks
+    /// them neither below 0 nor over the end: each jump starts the buffer anew,
+    /// and what follows in order plays.
+    #[test]
+    fn numbers_that_keep_jumping_back_start_the_buffer_again() {
+        let mut buffer = JitterBuffer::new();
+        let mut at = 0.0;
+        arrive(&mut buffer, at, 0, false);
+        assert_eq!(play(&mut buffer, at + 25.0), Some(0));
+        let last = 0xffff_ffce;
+        for seq in [1 << 31, 0, 1 << 31, last] {
+            for _ in 0..LATE_RUN {
+                at += 1.0;
+                arrive(&mut buffer, at, seq, true);
+            }
+            at += 60.0;
+            // The copy of the frame before the jump comes first.
+            assert_eq!(play(&mut buffer, at), Some(seq.wrapping_sub(1) as u8));
+            assert_eq!(play(&mut buffer, at), Some(seq as u8));
+        }
+        for n in 1..=100u32 {
+            let seq = last.wrapping_add(n);
+            arrive(&mut buffer, at + f64::from(n) * 10.0, seq, false);
+            let played = play(&mut buffer, at + f64::from(n) * 10.0 + 5.0);
+            assert_eq!(played, Some(seq as u8));
+        }
+    }
+
+    /// The arrivals of the run that started the buffer again still count
+    /// against its new numbers: the target knows how late they were.
+    #[test]
+    fn a_restart_keeps_the_timing_of_its_run() {
+        let mut buffer = JitterBuffer::new();
+        arrive(&mut buffer, 0.0, 1_000_000, false);
+        assert_eq!(play(&mut buffer, 25.0), Some(1_000_000u32 as u8));
+        // The numbering starts over, and frames come five at a time: the first
+        // of them 40 ms late.
+        let at = |n: u32| 30.0 + f64::from(n / 5 * 5 + 4) * 10.0;
+        for n in 0..LATE_RUN as u32 + 15 {
+            arrive(&mut buffer, at(n), n, false);
+        }
+        let target = buffer.target().as_secs_f64();
+        assert!((target - 0.050).abs() < 1e-9, "{target}");
+        let last = LATE_RUN as u32 - 1;
+        assert_eq!(play(&mut buffer, at(last) + 200.0), Some(last as u8));
     }
 
     /// Delays of 1 ms plus up to `jitter_ms`, uniformly: the target is their

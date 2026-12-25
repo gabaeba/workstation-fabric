@@ -655,6 +655,14 @@ pub(super) async fn send_frame<T: Serialize>(
     timeout(limit, write_frame(send, msg)).await?
 }
 
+/// Keepalive ticks without a word from the peer that make a silence. Counted
+/// instead of timed: after this computer stood still, the timer fires once
+/// before what arrived meanwhile is read, and its own pause is no silence of
+/// the peer.
+fn silent_ticks(t: &Timeouts) -> u128 {
+    t.input_silence.as_millis() / t.input_keepalive.as_millis().max(1)
+}
+
 /// Controller side of one episode.
 async fn run_controller(
     inner: Arc<Inner>,
@@ -716,7 +724,8 @@ async fn run_controller(
         let mut seq = 0u32;
         let mut tick = tokio::time::interval(t.input_keepalive);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let (mut last_sent, mut last_heard) = (Instant::now(), Instant::now());
+        let mut last_sent = Instant::now();
+        let (mut quiet, silence) = (0, silent_ticks(&t));
         loop {
             tokio::select! {
                 msg = rx.recv() => match msg {
@@ -754,7 +763,7 @@ async fn run_controller(
                             debug!("cannot send pointer datagram: {e}");
                         }
                     }
-                    Some(CtlMsg::Reply(InputReply::Keepalive)) => last_heard = Instant::now(),
+                    Some(CtlMsg::Reply(InputReply::Keepalive)) => quiet = 0,
                     Some(CtlMsg::Reply(InputReply::Revoked { reason })) => {
                         return format!("revoked by peer: {reason}");
                     }
@@ -767,7 +776,8 @@ async fn run_controller(
                     if let Some(reason) = inner.renew_lease(peer, episode) {
                         return reason.to_string();
                     }
-                    if last_heard.elapsed() >= t.input_silence {
+                    quiet += 1;
+                    if quiet > silence {
                         return "input timeout".to_string();
                     }
                     if last_sent.elapsed() >= t.input_keepalive {
@@ -945,12 +955,13 @@ pub(super) async fn serve_input(
         });
         let mut tick = tokio::time::interval(t.input_keepalive);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let (mut last_sent, mut last_heard) = (Instant::now(), Instant::now());
+        let mut last_sent = Instant::now();
+        let (mut quiet, silence) = (0, silent_ticks(&t));
         loop {
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(RcvMsg::Frame(frame)) => {
-                        last_heard = Instant::now();
+                        quiet = 0;
                         match frame {
                             InputFrame::Key { usage, down } => {
                                 if keymap::is_known(usage) && guard.held.key(usage, down) {
@@ -994,7 +1005,8 @@ pub(super) async fn serve_input(
                     None => return ("stopped".to_string(), None),
                 },
                 _ = tick.tick() => {
-                    if last_heard.elapsed() >= t.input_silence {
+                    quiet += 1;
+                    if quiet > silence {
                         return ("input timeout".to_string(), None);
                     }
                     if last_sent.elapsed() >= t.input_keepalive {

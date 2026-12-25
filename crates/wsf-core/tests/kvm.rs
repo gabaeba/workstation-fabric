@@ -485,6 +485,36 @@ async fn keepalive_silence_releases_and_restores_local() {
     b.shutdown().await;
 }
 
+/// Computers that stood still for longer than the silence they allow hear each
+/// other as soon as they go on: control continues.
+#[tokio::test]
+async fn a_stall_of_the_computer_is_no_silence_of_the_peer() {
+    let (a, b, recorder) = pair(true).await;
+    let mut capture = FakeCapture::attach(&a);
+    take_control(&a, &b).await;
+    let (mut ea, mut eb) = (a.subscribe(), b.subscribe());
+    for n in 1..=3 {
+        // Both nodes run on this thread.
+        std::thread::sleep(timeouts().input_silence + Duration::from_millis(100));
+        // The timers have their turn before the next word from the peer.
+        tokio::time::sleep(timeouts().input_keepalive * 2).await;
+        capture.key(SHIFT, n % 2 == 1);
+        recorder
+            .wait_for("the key", |_| recorder.actions().len() == n)
+            .await;
+    }
+    for events in [&mut ea, &mut eb] {
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event, NodeEvent::ControlEnded { .. }),
+                "{event:?}"
+            );
+        }
+    }
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
 #[tokio::test]
 async fn session_loss_mid_drag_releases_the_button() {
     let (a, b, recorder) = pair(true).await;

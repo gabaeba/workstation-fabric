@@ -312,8 +312,19 @@ async fn start_viewer(
     dial: &[SocketAddr],
     log: &Arc<Log>,
 ) -> Node {
+    start_viewer_with(home, trusted, dial, log, timeouts()).await
+}
+
+async fn start_viewer_with(
+    home: PathBuf,
+    trusted: &[DeviceId],
+    dial: &[SocketAddr],
+    log: &Arc<Log>,
+    timeouts: wsf_core::Timeouts,
+) -> Node {
     trusted.iter().for_each(|id| trust(&home, *id));
     let mut cfg = config(home, localhost(), "viewer");
+    cfg.timeouts = timeouts;
     cfg.manual_addrs = dial.to_vec();
     cfg.display_viewer = Some(Box::new(Viewer(log.clone())));
     cfg.virtual_camera = Some(Box::new(Viewer(log.clone())));
@@ -487,10 +498,11 @@ async fn viewing_and_extending_are_granted_separately() {
         assert_eq!(pair.log.opened.lock().unwrap().len(), 0);
         pair.viewer.view(source, monitor(1), target).unwrap();
         pair.frames(3).await;
-        // Granted while the request keeps being repeated: it starts by itself.
+        // Another monitor does not wait for the end on this one.
         pair.viewer.unview(&monitor(1)).unwrap();
-        pair.viewer.view(source, monitor(2), other).unwrap();
         assert_eq!(ended(&mut ev).await, "stopped");
+        // Granted while the request keeps being repeated: it starts by itself.
+        pair.viewer.view(source, monitor(2), other).unwrap();
         assert_eq!(ended(&mut ev).await, "refused: not allowed");
         pair.source.set_allow(viewer, refused, true).unwrap();
         pair.frames(3).await;
@@ -692,6 +704,38 @@ async fn after_an_outage_the_same_display_comes_back() {
         "{keys:?}"
     );
     pair.stop().await;
+}
+
+/// A computer that stood still for longer than the silence it allows hears its
+/// peer as soon as it goes on: its own pause is not the peer's silence.
+#[tokio::test]
+async fn a_stall_of_the_viewer_is_no_silence_of_the_source() {
+    let (home, viewer_id) = new_home("viewer");
+    let log = Arc::new(Log::default());
+    let (source, _) = start_source(new_home("source").0, viewer_id, &log).await;
+    let mut t = timeouts();
+    t.display_silence = Duration::from_millis(500);
+    let stall = t.display_silence + Duration::from_millis(100);
+    let viewer = start_viewer_with(home, &[source.id()], &[source.local_addr()], &log, t).await;
+    ready(&viewer, source.id()).await;
+    source
+        .set_allow(viewer_id, Capability::Extend, true)
+        .unwrap();
+    viewer.view(source.id(), monitor(1), VIRTUAL).unwrap();
+    log.until("frames", || log.shown() >= 3).await;
+    let mut events = viewer.subscribe();
+    // Both nodes run on this thread.
+    std::thread::sleep(stall);
+    let goal = log.shown() + 30;
+    log.until("frames", || log.shown() >= goal).await;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, NodeEvent::DisplayEnded { .. }),
+            "{event:?}"
+        );
+    }
+    viewer.shutdown().await;
+    source.shutdown().await;
 }
 
 #[tokio::test]

@@ -58,6 +58,15 @@ publish a version without a section in this file.
   restarted, if the camera extension of OBS was allowed while it ran. It now sees the
   camera within seconds. Where macOS still hides it, as it may after an update of OBS,
   the app says to restart it.
+- On a computer too slow for a display's or camera's frames, or too busy, the picture stood
+  still for good. It now shows fewer pictures a second.
+- After a computer stood still for a few seconds, a display that it showed closed with "no
+  more data from the peer", and after half a second control ended with "input timeout",
+  although the other computer had kept sending. Both now go on.
+- A paired computer that sent damaged frame numbers could stop the service's sound, and one
+  that sent a pointer position far outside could end its control or click on the wrong monitor.
+- A sound output that changed its format while it played, as a headset that turns its
+  microphone on, could play a moment of garbled sound.
 
 ## [0.6.0] - 2026-12-23
 
