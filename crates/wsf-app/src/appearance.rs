@@ -286,19 +286,24 @@ impl Theme {
         }
     }
 
-    /// Why this theme cannot be used, if it cannot be read.
+    /// Why this theme cannot be used, if it cannot be read. Judged by the colors
+    /// that are drawn: a secondary text, a link or a status that is hard to read
+    /// moves toward the text, so the text has to be readable wherever one is.
     pub fn problem(&self) -> Option<&'static str> {
         let [accent, bg, side, fg, ok, warn, bad] = self.colors;
-        let tones = self.derived();
-        let (field, panel) = (tones[5], tones[10]);
+        // The surfaces and the text are the same in high contrast.
+        let t = self.tones(false);
         if ratio(fg, side) < TEXT_CONTRAST {
             return Some(tr!("The text is hard to read on the sidebar"));
         }
-        if [bg, panel, field]
+        if [bg, t.panel, t.field, t.warn_soft, t.bad_soft]
             .iter()
             .any(|g| ratio(fg, *g) < TEXT_CONTRAST)
         {
             return Some(tr!("The text is hard to read on the background"));
+        }
+        if ratio(fg, t.select) < TEXT_CONTRAST {
+            return Some(tr!("The text is hard to read on the selected entry"));
         }
         if ratio(accent, bg) < MARK_CONTRAST {
             return Some(tr!("The accent is too close to the background"));
@@ -348,7 +353,9 @@ struct ThemeFile {
 }
 
 impl ThemeFile {
-    /// The theme if every value is in range and it can be read.
+    /// The theme if every value is in range. Whether it can be read is asked where
+    /// one is imported or changed: one that was saved before a rule was stricter is
+    /// still the user's.
     fn check(self, id: String) -> Result<Theme, &'static str> {
         let name = clean_name(&self.name)?;
         if self.contrast > 100 {
@@ -361,14 +368,13 @@ impl ThemeFile {
                 .and_then(|text| parse_hex(text))
                 .ok_or(tr!("A color is missing or not written as #rrggbb"))?;
         }
-        let theme = Theme {
+        Ok(Theme {
             id,
             name,
             dark: self.dark,
             contrast: self.contrast,
             colors,
-        };
-        theme.problem().map_or(Ok(theme), Err)
+        })
     }
 }
 
@@ -649,6 +655,9 @@ impl Appearance {
             return Err(tr!("The theme is from another version of this app"));
         }
         let theme = file.check(String::new())?;
+        if let Some(why) = theme.problem() {
+            return Err(why);
+        }
         let dark = theme.dark;
         self.add(theme)?;
         self.mode = if dark { Mode::Dark } else { Mode::Light };
@@ -995,6 +1004,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A theme is refused exactly when a text of it cannot be read somewhere,
+    /// the selected entry and the warnings included.
+    #[test]
+    fn a_theme_with_a_text_that_cannot_be_read_is_refused() {
+        // Gray on black, with an accent that brightens the selection.
+        let mut theme = Theme {
+            id: "copy".into(),
+            name: "Gray".into(),
+            dark: true,
+            contrast: 50,
+            colors: [
+                0x777777, 0x000000, 0x222222, 0x8e8e8e, 0x50fa7b, 0xf1fa8c, 0xff5555,
+            ]
+            .map(hex),
+        };
+        assert_eq!(
+            theme.problem(),
+            Some("The text is hard to read on the selected entry")
+        );
+        let mut look = Appearance::default();
+        assert!(look.import(theme.export().as_bytes()).is_err());
+        // One that was saved before this was asked stays.
+        theme.id = "own-1".into();
+        look.themes.push(theme.clone());
+        let (loaded, lost) = Appearance::from_json(look.to_json().as_bytes()).unwrap();
+        assert_eq!((loaded.themes, lost), (vec![theme.clone()], 0));
+        // Every shade of the text: from the first one that is taken on, each
+        // text can be read on each surface it is drawn on.
+        let mut taken = 0;
+        for shade in 0x80..=0xff {
+            theme.colors[Role::Text as usize] = [shade; 3];
+            if theme.problem().is_some() {
+                assert_eq!(taken, 0, "{shade:x}");
+                continue;
+            }
+            taken += 1;
+            for high in [false, true] {
+                let t = theme.tones(high);
+                for (text, grounds) in [
+                    (t.fg, &[t.bg, t.side, t.panel, t.field, t.select][..]),
+                    (t.fg, &[t.warn_soft, t.bad_soft]),
+                    (t.link, &[t.bg, t.side, t.select]),
+                    (t.warn, &[t.bg, t.warn_soft]),
+                    (t.bad, &[t.bg, t.bad_soft]),
+                ] {
+                    let least = grounds.iter().map(|g| ratio(text, *g));
+                    let least = least.fold(f32::MAX, f32::min);
+                    assert!(least >= TEXT_CONTRAST, "{shade:x}: {least}");
+                }
+            }
+        }
+        assert!(taken > 0x40, "{taken}");
     }
 
     /// The two default themes are drawn with the approved colors, and a small

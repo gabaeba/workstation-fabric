@@ -102,6 +102,13 @@ publish a version without a section in this file.
 - `accept` ended when an earlier `pair` failed, although its window was still open.
 - `context "input" quiet on` works for a context with the name of a setting, and an empty
   argument of a program that a context opens is no longer lost.
+- A display lost its **Stop** button and its place in the drawing of the monitors when its
+  monitor became the main one or got another scale.
+- Errors from the start of the app stayed in English in the other languages. So did parts of
+  some errors of the background service, where the identity key is, and what `allow` says when
+  there is no camera or sound to share.
+- A theme whose text cannot be read on the selected entry or on a warning is now refused when
+  you import or change one. A theme that you saved before stays as it is.
 - `wsf update --check --json` printed nothing in a build without updates, or without the
   system's certificates. It now prints the report with the reason.
 

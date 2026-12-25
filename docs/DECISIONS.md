@@ -2960,7 +2960,9 @@ and no longer the app.
 2. **Text can always be read.** Each color used as text moves toward the text
    color until it reaches 4.5 to 1 on every surface it is drawn on; status marks
    and the focus ring need 3 to 1. A theme whose own text fails is refused, on
-   import and while editing, and the last readable one stays.
+   import and while editing, and the last readable one stays. Since 2026-12-25 that is judged
+   by the colors as they are drawn, with the selected entry and the warnings among the
+   surfaces. A theme that was saved before is not asked again.
 3. **The two default themes use the exact colors of the approved mock.** They
    differ from the derived ones, most of all in the tinted surfaces. The
    difference fades out as a copy's colors move away from the default theme, so
@@ -3613,3 +3615,6 @@ Where there was a choice:
     about a failed pairing ended them.
 12. **A copy made again is told again, one that only moved up is not.** The entry keeps its
     number, which the app's pictures go by. What tells them apart is that a copy was made here.
+13. **Of the service's texts, one that has words in front is the outer one.** A text that begins
+    with a name, a path or a number would take the words before it for a part of that. Rejected:
+    marking the texts that hold others by hand, which the next one would miss.

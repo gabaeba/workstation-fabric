@@ -160,6 +160,80 @@ fn values_are_not_read_as_places() {
     assert_eq!(fill("{a} and {b", &[("a", &1)]), "1 and {b");
 }
 
+/// The words around a text are found first, also where the text in them begins
+/// with a path or a number, which could be anything; and a store's or an input's
+/// name is a text of its own.
+#[test]
+fn the_outer_text_is_found_before_the_one_in_it() {
+    set(Some(Language::German));
+    let around = |key: &str, why: &str| {
+        let key = current().unwrap().text(key).expect("a translation");
+        fill(key, &[("why", &service(why))])
+    };
+    for inner in [
+        "64 files wait to be sent already",
+        r"D:\Docs is not a file; folders are not sent",
+        r"C:\missing is not a folder",
+        "too many files",
+    ] {
+        assert_ne!(service(inner), inner);
+        for (before, key) in [
+            ("configuration error: ", "configuration error: {why}"),
+            ("I/O error: ", "I/O error: {why}"),
+        ] {
+            assert_eq!(service(&format!("{before}{inner}")), around(key, inner));
+        }
+    }
+    // Words that stand behind another text are the outer ones too.
+    assert_eq!(
+        service("could not start X: y; every file was put back"),
+        around("{why}; every file was put back", "could not start X: y")
+    );
+
+    let dpapi = "Windows data protection (DPAPI)";
+    for store in [dpapi, "macOS keychain", "Secret Service"] {
+        let to = service("a file in the home, moving to Secret Service");
+        let to = to.replace(&service("Secret Service"), &service(store));
+        let moving = format!("a file in the home, moving to {store}");
+        assert_eq!(service(&moving), to);
+        let why = "the default keyring is not saved to disk";
+        let because = service(&format!("{moving} ({why})"));
+        assert!(because.contains(&service(store)), "{because}");
+        assert!(because.contains(&service(why)), "{because}");
+        let missing = service(&format!(
+            "cannot read the identity key from the {store}: timed out"
+        ));
+        assert!(missing.contains(&service(store)), "{missing}");
+    }
+    let warned = service("DELL U2723QE does not list input 31; added anyway");
+    assert!(warned.contains(&service("input 31")), "{warned}");
+    assert!(warned.starts_with("DELL U2723QE "), "{warned}");
+    // An input with a name keeps it.
+    let named = service("switch DELL U2723QE to HDMI 1");
+    assert!(named.contains("HDMI 1"), "{named}");
+    set(None);
+}
+
+/// Comments and strings of any kind hide nothing and hold no texts.
+#[test]
+fn the_scanner_reads_rust_as_the_compiler_does() {
+    let source = r###"
+        /* tr!("in a comment") /* and one in it */ msg!("still in it") */
+        fn odd() {
+            let raw = r#"an odd " quote and \u tr!("in a raw string")"#;
+            let bytes = (b"\"", br"\", br##"a "# b"##, b'"');
+            let r#type = 1 / 2 * 3;
+            tr!("found, {n}", n = r"x");
+        }
+        fn next() { tr!(r"C:\new"); }
+    "###;
+    let mut found = BTreeMap::new();
+    scan::read("odd.rs", source, &mut found);
+    let keys: Vec<&str> = found.keys().map(String::as_str).collect();
+    assert_eq!(keys, [r"C:\new", "found, {n}"]);
+    assert_eq!(found["found, {n}"].at, ["odd.rs, fn odd"]);
+}
+
 #[test]
 fn a_text_of_the_service_is_translated_with_the_text_in_it() {
     let catalog: &'static Catalog = Box::leak(Box::new(Catalog {

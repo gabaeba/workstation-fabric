@@ -72,7 +72,7 @@ pub fn in_one_line(path: &Path) -> String {
     lines
 }
 
-fn read(name: &str, source: &str, found: &mut BTreeMap<String, Found>) {
+pub(crate) fn read(name: &str, source: &str, found: &mut BTreeMap<String, Found>) {
     let mut function = "";
     let mut rest = source;
     while let Some(token) = Token::next(&mut rest) {
@@ -144,12 +144,24 @@ impl<'a> Token<'a> {
                 *rest = text.split_once('\n').map_or("", |(_, after)| after);
                 continue;
             }
+            if text.starts_with("/*") {
+                *rest = after_comment(text);
+                continue;
+            }
             let first = text.chars().next()?;
             if first.is_alphabetic() || first == '_' {
                 let end = text.find(|c: char| !(c.is_alphanumeric() || c == '_'));
                 let (word, after) = text.split_at(end.unwrap_or(text.len()));
                 *rest = after;
-                return Some(Token::Word(word));
+                let literal = match word {
+                    "r" | "br" | "cr" => raw_string(rest),
+                    "b" | "c" if after.starts_with('"') => {
+                        *rest = &after[1..];
+                        Some(string(rest))
+                    }
+                    _ => None,
+                };
+                return Some(literal.map_or(Token::Word(word), Token::Text));
             }
             *rest = &text[first.len_utf8()..];
             if first == '"' {
@@ -175,6 +187,39 @@ impl<'a> Token<'a> {
             return Some(Token::Mark(first));
         }
     }
+}
+
+/// What follows the block comment that `text` begins with. One may hold others.
+fn after_comment(text: &str) -> &str {
+    let (mut rest, mut depth) = (text, 0);
+    loop {
+        let at = rest.find(['/', '*']).expect("a closed comment");
+        rest = &rest[at..];
+        let step = match rest.get(..2) {
+            Some("/*") => 1,
+            Some("*/") => -1,
+            _ => {
+                rest = &rest[1..];
+                continue;
+            }
+        };
+        rest = &rest[2..];
+        depth += step;
+        if depth == 0 {
+            return rest;
+        }
+    }
+}
+
+/// A raw string literal; `rest` starts after its `r`. `None` if it is something
+/// else, such as the name `r#type`.
+fn raw_string(rest: &mut &str) -> Option<String> {
+    let hashes = rest.len() - rest.trim_start_matches('#').len();
+    let body = rest[hashes..].strip_prefix('"')?;
+    let end = format!("\"{}", &rest[..hashes]);
+    let (text, after) = body.split_once(&end).expect("a closed string");
+    *rest = after;
+    Some(text.to_string())
 }
 
 /// A string literal as the compiler reads it; `rest` starts after its quote.

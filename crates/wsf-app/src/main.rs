@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use gpui::{App, AppContext, Entity, QuitMode};
 use gpui_platform::application;
+use wsf_app::appearance::Appearance;
 use wsf_app::bridge::{self, Bridge, FromService, ServiceState};
 use wsf_app::i18n;
 use wsf_app::model::{self, ServiceView, TrayAction};
@@ -105,6 +106,8 @@ fn main() -> ExitCode {
     app.on_reopen(move |_| {
         let _ = reopen.try_send(TrayAction::Open);
     });
+    // First: it sets the language, and what fails from here on is said in it.
+    let look = Appearance::load(&home);
     app.run(move |cx: &mut App| {
         // Not before `run`: macOS takes the first process of the bundle that registers for
         // the app it launched. If that is the service, opening the app again opens the
@@ -119,10 +122,10 @@ fn main() -> ExitCode {
         ui::bind_keys(cx);
         let store = cx.new(|_| {
             let mut store = Store::new(bridge, args.display, !args.no_focus);
+            store.use_appearance(look, &home);
             store.check_start_at_sign_in();
             store.read_microphone();
             store.read_lock_screen();
-            store.load_appearance(&home);
             store.follow_system = true;
             store.updater(home, app_lock);
             store

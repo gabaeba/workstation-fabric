@@ -26,7 +26,7 @@ use wsf_platform::Accessibility;
 use wsf_update::install::{self, Done, Installed, Ready};
 use wsf_update::{Https, Report};
 
-use crate::appearance::{Appearance, Role as ColorRole};
+use crate::appearance::{Appearance, Loaded, Role as ColorRole};
 use crate::bridge::{Bridge, FromService, ServiceState, ToService};
 use crate::field::NameText;
 use crate::i18n::{self, Language};
@@ -222,9 +222,8 @@ impl Store {
         }
     }
 
-    /// Reads the saved appearance of this home, before the window opens.
-    pub fn load_appearance(&mut self, home: &Path) {
-        let loaded = Appearance::load(home);
+    /// Takes the saved appearance of this home, before the window opens.
+    pub fn use_appearance(&mut self, loaded: Loaded, home: &Path) {
         self.appearance = loaded.look;
         self.may_save_look = loaded.may_save;
         self.home = Some(home.to_path_buf());
@@ -2400,7 +2399,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let mac = crate::model::tests::online_mac();
         let (store, view, _, cx) = connected(cx, vec![mac], Page::Appearance);
-        store.update(cx, |s, _| s.load_appearance(&home));
+        store.update(cx, |s, _| s.use_appearance(Appearance::load(&home), &home));
         click(cx, "theme-dracula");
         let saved = || Appearance::load(&home).look.theme(true);
         assert_eq!(saved().name, "Dracula");
@@ -2440,7 +2439,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let mac = crate::model::tests::online_mac();
         let (store, _, _, cx) = connected(cx, vec![mac], Page::Settings);
-        store.update(cx, |s, _| s.load_appearance(&home));
+        store.update(cx, |s, _| s.use_appearance(Appearance::load(&home), &home));
         assert_eq!(Page::Settings.title(), "Settings");
         // The system's, English, Portuguese.
         click(cx, "menu-language");

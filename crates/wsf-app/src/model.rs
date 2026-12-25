@@ -580,10 +580,12 @@ pub fn monitors_showing(snapshot: &Snapshot, id: &DeviceId) -> Vec<usize> {
     monitors
 }
 
-/// A local monitor's number, counted from 1 as `screens` prints them.
+/// The number of the local monitor at that place, counted from 1 as `screens`
+/// prints them, whatever its scale is now and whichever is the main one: as the
+/// service finds the monitor of a display.
 fn monitor_number(snapshot: &Snapshot, screen: &ScreenInfo) -> Option<usize> {
-    let index = snapshot.local_screens.iter().position(|s| s == screen)?;
-    Some(index + 1)
+    let mut screens = snapshot.local_screens.iter();
+    Some(screens.position(|s| s.same_place(screen))? + 1)
 }
 
 /// Show on, or stop showing on, each local monitor, as the tray and the
@@ -1646,7 +1648,7 @@ pub fn context_preview(snapshot: &Snapshot, c: &ContextInfo, os: &str) -> Option
             monitor,
             to: Some(_),
             ..
-        } => place_number(snapshot, monitor).is_none(),
+        } => monitor_number(snapshot, monitor).is_none(),
         _ => false,
     };
     let differences = plan.differences.iter().filter(|d| !away(d));
@@ -1659,12 +1661,6 @@ pub fn context_preview(snapshot: &Snapshot, c: &ContextInfo, os: &str) -> Option
     })
 }
 
-/// The number of the local monitor at that place, whatever its scale is now.
-fn place_number(snapshot: &Snapshot, monitor: &ScreenInfo) -> Option<usize> {
-    let mut screens = snapshot.local_screens.iter();
-    Some(screens.position(|s| s.same_place(monitor))? + 1)
-}
-
 fn planned(snapshot: &Snapshot, plan: &ContextPlan) -> Snapshot {
     let mut desk = snapshot.clone();
     for p in &mut desk.peers {
@@ -1672,7 +1668,7 @@ fn planned(snapshot: &Snapshot, plan: &ContextPlan) -> Snapshot {
         p.placement = placed.map(|to| to.side);
     }
     let shown = plan.views.iter().filter_map(|v| {
-        let n = place_number(snapshot, &v.monitor)?;
+        let n = monitor_number(snapshot, &v.monitor)?;
         Some(DisplayInfo {
             role: DisplayRole::Viewer,
             peer: v.peer,
@@ -1700,7 +1696,7 @@ fn missing_rows(snapshot: &Snapshot, c: &ContextInfo, plan: &ContextPlan) -> Vec
     let mut rows = Vec::new();
     for (view, item) in plan.views.iter().zip(displays) {
         let name = peer_name(snapshot, &view.peer);
-        let (title, why) = match (place_number(snapshot, &view.monitor), stopped(item)) {
+        let (title, why) = match (monitor_number(snapshot, &view.monitor), stopped(item)) {
             (None, _) => (
                 tr!("{name} on a monitor that is not connected", name),
                 tr!(
@@ -1753,7 +1749,7 @@ fn change_row(snapshot: &Snapshot, c: &ContextInfo, of: Difference, os: &str) ->
         Difference::View { monitor, from, to } => {
             let what = |s: &Shown| shown_words(snapshot, &s.peer, &s.target);
             let named = |s: &Shown| [peer_name(snapshot, &s.peer), what(s)].join(comma);
-            match (to, place_number(snapshot, &monitor)) {
+            match (to, monitor_number(snapshot, &monitor)) {
                 (Some(to), n) => {
                     let mut detail = vec![capitalized(&what(&to))];
                     detail.extend(from.map(|from| now(&named(&from))));
@@ -1897,7 +1893,7 @@ pub fn actions_in_words(snapshot: &Snapshot, c: &ContextInfo) -> (String, Vec<St
             area,
         } => {
             let program = program(path);
-            match (place_number(snapshot, monitor), area) {
+            match (monitor_number(snapshot, monitor), area) {
                 (None, _) => tr!(
                     "Move the windows of {program} to a monitor that is not connected.",
                     program
@@ -2367,7 +2363,7 @@ fn setup_words(s: &Snapshot) -> String {
     let displays = s.displays.iter().filter(is_display);
     for d in displays.filter(|d| d.role == DisplayRole::Viewer) {
         let name = peer_name(s, &d.peer);
-        let n = d.screen.as_ref().and_then(|m| place_number(s, m));
+        let n = d.screen.as_ref().and_then(|m| monitor_number(s, m));
         words.push(match n {
             Some(n) => tr!("{name} on monitor {n}", name, n),
             None => tr!("{name} on a monitor that is not connected", name),
@@ -3449,7 +3445,8 @@ fn shown_words(snapshot: &Snapshot, id: &DeviceId, target: &DisplayTarget) -> St
             }
         }
         DisplayTarget::Screen(screen) => {
-            match screens_of(snapshot, id).iter().position(|s| s == screen) {
+            let mut screens = screens_of(snapshot, id).iter();
+            match screens.position(|s| s.same_place(screen)) {
                 Some(index) => tr!("screen {n}", n = index + 1),
                 None => tr!(
                     "a screen of {size}",
@@ -3626,6 +3623,7 @@ pub fn canvas(snapshot: &Snapshot, width: f32, height: f32) -> Canvas {
     for p in &mut peers {
         p.rect = fit(p.rect);
     }
+    let on = |d: &DisplayInfo, m: &ScreenInfo| d.screen.is_some_and(|s| s.same_place(m));
     let monitors = snapshot
         .local_screens
         .iter()
@@ -3642,7 +3640,7 @@ pub fn canvas(snapshot: &Snapshot, width: f32, height: f32) -> Canvas {
             shows: snapshot
                 .displays
                 .iter()
-                .find(|d| d.role == DisplayRole::Viewer && d.screen == Some(*m))
+                .find(|d| d.role == DisplayRole::Viewer && on(d, m))
                 .map(|d| {
                     format!(
                         "{}{}{} · {}",
@@ -3653,7 +3651,7 @@ pub fn canvas(snapshot: &Snapshot, width: f32, height: f32) -> Canvas {
                     )
                 }),
             shown: (snapshot.displays.iter())
-                .find(|d| d.role == DisplayRole::Viewer && d.screen == Some(*m))
+                .find(|d| d.role == DisplayRole::Viewer && on(d, m))
                 .map(|d| {
                     let what = match d.target {
                         DisplayTarget::Virtual(_) => tr!("virtual"),
@@ -3853,6 +3851,10 @@ pub fn crossing_caption(snapshot: &Snapshot, os: &str) -> String {
         return paused_caption(snapshot);
     }
     let screens = &snapshot.local_screens;
+    let kind = device_kind(os);
+    if screens.is_empty() {
+        return tr!("This {kind} reported no monitors.", kind);
+    }
     let placed = paired_in_order(snapshot).into_iter();
     let ways: Vec<String> = placed
         .filter_map(|p| {
@@ -3891,9 +3893,9 @@ pub fn crossing_caption(snapshot: &Snapshot, os: &str) -> String {
             })
         })
         .collect();
-    let kind = device_kind(os);
     let shows = |d: &DisplayInfo| {
-        d.role == DisplayRole::Viewer && d.screen.is_some_and(|m| screens.contains(&m))
+        let here = |m| monitor_number(snapshot, m).is_some();
+        d.role == DisplayRole::Viewer && d.screen.as_ref().is_some_and(here)
     };
     match (ways.is_empty(), snapshot.displays.iter().any(shows)) {
         (true, false) => tr!(
@@ -8111,6 +8113,43 @@ pub(crate) mod tests {
         assert_eq!(
             pointer_sentence(&s, &s.peers[0], "macos"),
             "MacBook Pro sits nowhere and no monitor here shows it: the pointer stays on this Mac."
+        );
+    }
+
+    /// The service finds the monitor of a display by its place. So does the
+    /// app, or the display could not be stopped here after its monitor became
+    /// the main one or got another scale.
+    #[test]
+    fn a_display_stays_on_its_monitor_when_the_scale_or_the_main_one_changes() {
+        let id = DeviceId([MAC; 32]);
+        let mut s = snapshot(vec![peer(MAC, "MacBook Pro", true)]);
+        s.displays.push(virtual_display(id, screen(2560)));
+        let told = |s: &Snapshot| {
+            let row = shown_here(s).remove(0);
+            (row.title, row.stop, crossing_caption(s, "windows"))
+        };
+        let before = told(&s);
+        assert_eq!(before.1, Some(Command::Unview(2)));
+        let shows = |s: &Snapshot| {
+            let monitors = canvas(s, 800., 240.).monitors;
+            monitors.into_iter().map(|m| (m.shows, m.shown)).collect()
+        };
+        let drawn: Vec<_> = shows(&s);
+        assert!(drawn[0].0.is_none() && drawn[1].0.is_some());
+        s.local_screens[0].primary = false;
+        s.local_screens[1].primary = true;
+        s.local_screens[1].scale_milli = 1250;
+        assert_eq!(told(&s), before);
+        assert_eq!(shows(&s), drawn);
+    }
+
+    #[test]
+    fn a_device_without_monitors_has_no_edges_to_cross() {
+        let mut s = placed_two();
+        s.local_screens.clear();
+        assert_eq!(
+            crossing_caption(&s, "windows"),
+            "This PC reported no monitors."
         );
     }
 

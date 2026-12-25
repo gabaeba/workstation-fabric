@@ -10,8 +10,9 @@ use crate::{msg, tr};
 
 /// The texts of the service that the app shows. A place named `why` holds
 /// another text of the service, one named `list` several with commas between
-/// them; every other one holds a name, a path, a number or an error of the
-/// system, which stay as they are: a device can have any name. A test looks each
+/// them, `store` one of [`STORES`] and `input` a monitor's input, by its number
+/// or its name; every other one holds a name, a path, a number or an error of
+/// the system, which stay as they are: a device can have any name. A test looks each
 /// one up in the sources of the service.
 #[rustfmt::skip]
 pub(super) const TEXTS: &[&str] = &[
@@ -100,6 +101,7 @@ pub(super) const TEXTS: &[&str] = &[
     // Where the identity key is.
     msg!("Windows data protection (DPAPI)"),
     msg!("macOS keychain"),
+    msg!("Secret Service"),
     msg!("a file in the home"),
     msg!("a file in the home ({why})"),
     msg!("a file in the home, moving to {store}"),
@@ -217,6 +219,9 @@ pub(super) const TEXTS: &[&str] = &[
     msg!("no address known for {id}; use host:port"),
     msg!("no pairing prompt {id} is waiting for an answer"),
     msg!("this device has no clipboard adapter: nothing is shared"),
+    msg!("this device cannot capture its sound: nothing is sent"),
+    msg!("this device cannot capture its microphone: nothing is sent"),
+    msg!("this device cannot share a camera: nothing is sent"),
     msg!("saving context {name}"),
     msg!("saving context {name} again"),
     msg!("switching to context {name}"),
@@ -381,6 +386,14 @@ pub(super) const TEXTS: &[&str] = &[
     msg!("Replaced Workstation Fabric in {path} with version {version}."),
 ];
 
+/// Where an identity key can be. One of them ends in brackets, as some texts do
+/// after the store.
+const STORES: [&str; 3] = [
+    "Windows data protection (DPAPI)",
+    "macOS keychain",
+    "Secret Service",
+];
+
 /// How often a text can hold another one.
 const DEPTH: usize = 4;
 
@@ -404,17 +417,19 @@ fn translated(c: &'static Catalog, text: &str, depth: usize) -> Option<String> {
         return Some(found.to_string());
     }
     let depth = depth.checked_sub(1)?;
-    // The text with the most words of its own says the most.
+    // The text with the most words of its own says the most. But a name, a path
+    // or a number in front takes in whatever stands there, also the words around
+    // the text: one that has words in front is the outer one.
     let fits = TEXTS
         .iter()
         .filter_map(|key| Some((key, places(key, text)?)));
-    let (key, values) = fits.max_by_key(|(key, _)| own_length(key))?;
+    let (key, values) = fits.max_by_key(|(key, _)| (!takes_any_front(key), own_length(key)))?;
     let values: Vec<(&str, String)> = values
         .into_iter()
         .map(|(name, value)| {
             let inner = |text: &str| translated(c, text, depth).unwrap_or_else(|| text.to_string());
             let value = match name {
-                "why" => inner(value),
+                "why" | "store" | "input" => inner(value),
                 "list" => {
                     let texts: Vec<String> = value.split(", ").map(inner).collect();
                     texts.join(tr!("list|, "))
@@ -428,6 +443,12 @@ fn translated(c: &'static Catalog, text: &str, depth: usize) -> Option<String> {
         .map(|(name, value)| (*name, value as &dyn std::fmt::Display))
         .collect();
     Some(fill(c.text(key)?, &values))
+}
+
+/// Whether a key begins with a place for something that is no text of the
+/// service.
+fn takes_any_front(key: &str) -> bool {
+    matches!(pieces(key).next(), Some(("", Some(name))) if name != "why")
 }
 
 fn own_length(key: &str) -> usize {
@@ -468,6 +489,13 @@ fn places<'a>(key: &'static str, text: &'a str) -> Option<Vec<(&'static str, &'a
     for (words, next) in parts {
         let name = open?;
         let at = match (next, words) {
+            _ if name == "store" => {
+                let store = STORES.iter().find(|store| {
+                    let after = rest.strip_prefix(**store);
+                    after.is_some_and(|after| after.starts_with(words))
+                });
+                store?.len()
+            }
             (None, "") => rest.len(),
             (None, words) => rest.strip_suffix(words)?.len(),
             (Some(_), words) => rest.find(words)?,

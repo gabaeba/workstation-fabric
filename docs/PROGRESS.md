@@ -303,6 +303,9 @@ in D97.
 | Two pictures of one peer on Wayland | Done in simulation | Unit test of `linux_edge` with the real controller, with the two windows hearing of the pointer in either order. Not on a desktop |
 | Events from during the start of the service | Done on Windows | `tests/demo.rs` with 250 ms added before the service listened to its node, 3 of 3 in debug and release builds, which failed each time before; `tests/node.rs` for a node with somebody who listens before it starts |
 | `pair` and `accept` beside each other, `listen` after a refusal, notifications of a second copy, words of a context line, the report as JSON | Done in simulation | `tests/demo.rs` with two services, `tests/audio.rs`, unit tests of `clip_notice` and `commands`. No notification was looked at |
+| Texts of the service in the languages of the app | Done in simulation | Tests of `wsf-text` in German with the real files: errors around errors, the three key stores, inputs of monitors. The scanner of the texts reads comments and strings of every kind. The new translations were not read by native speakers |
+| Themes, and the monitor of a display after a change of scale or of the main monitor | Tested in simulation | Unit tests of `appearance` over 128 shades of a theme's text, with all built-in themes accepted as before; model tests of `wsf-app`. The window was not opened |
+| The language of errors from the start of the app | Implemented | The saved language is read before the service is reached. No test reaches the start itself |
 | Video: parameter sets, unit headers, frame numbers, slice headers, empty windows | Done in simulation | Unit tests of `bitstream`, `h264`, `h264::dpb` and `picture`. No GPU was used |
 
 ## The Windows programs without the Visual C++ runtime (2026-12-22)
