@@ -425,6 +425,7 @@ impl Service {
             files_limit_gb: files.limit_gb,
             files: true,
             clips: node.clips(),
+            clips_copy_here: true,
         }
     }
 }

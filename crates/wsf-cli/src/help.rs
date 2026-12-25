@@ -503,7 +503,18 @@ pub const COMMANDS: &[(&str, &[Entry])] = &[
                         "clipboard",
                         "Lists what was copied here and what came from others, without what it says.",
                     ),
-                    ("clipboard copy <n>", "Puts copy n on the clipboard again."),
+                    (
+                        "clipboard copy <n>",
+                        "Puts copy n on the clipboard again, and sends it to every device that shares it, except files that came from one.",
+                    ),
+                    (
+                        "clipboard copy <n> here",
+                        "Puts it on this device's clipboard and sends it to nobody.",
+                    ),
+                    (
+                        "clipboard copy <n> to <device>[,<device>...]",
+                        "Sends it to these devices too. They have to be exactly the ones that share the clipboard now, or nothing is copied.",
+                    ),
                     ("clipboard cancel <n>", "Stops copy n on its way."),
                     ("clipboard clear", "Forgets all of them."),
                 ],

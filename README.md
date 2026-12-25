@@ -154,7 +154,7 @@ To take the keyboard and mouse back at any time, press **Ctrl+Alt+Shift+F12**
 |---|---|---|
 | Use a monitor here as an extra monitor of the other computer | Add virtual displays | **Devices > Show display > A new virtual display** |
 | See a screen the other computer already has | View this PC's screens | **Devices > Show display**, then pick the screen |
-| Share the clipboard | Share the clipboard, on both computers. For files also Send files here | Copy text, an image or files (up to 200 MB) on one, paste on the other. **Clipboard** lists the last copies, and a notification says when a large one can be pasted |
+| Share the clipboard | Share the clipboard, on both computers. For files also Send files here | Copy text, an image or files (up to 200 MB) on one, paste on the other. **Clipboard** lists the last copies: **Copy here** uses one again on this computer only, the arrow beside it also sends it. A notification says when a large one can be pasted |
 | Hear the other computer | Hear this PC's sound | **Sound and camera > System sound**, with its volume and mute |
 | Use the other computer's microphone in a call | Hear this PC's microphone | Under **Sound and camera**, on a Mac first **Install** the virtual microphone. Turn on **Microphone**, change **Speakers** to **Virtual microphone**, then pick **Workstation Fabric Microphone** in the call app. Not on Windows |
 | Use the other computer's webcam in a call | Use this PC's camera | Once: install [OBS Studio](https://obsproject.com), open it, click **Start Virtual Camera** and **Stop Virtual Camera**, and close it. Then turn on **Sound and camera > Camera** and pick **OBS Virtual Camera** in the call app. Not on Linux. The webcam stays on until you turn the switch off |

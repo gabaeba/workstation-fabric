@@ -292,6 +292,10 @@ pub struct Snapshot {
     /// The clipboard history, newest first.
     #[serde(default)]
     pub clips: Vec<ClipInfo>,
+    /// `clipboard copy <n> here` and `clipboard copy <n> to` say who gets a copy
+    /// of the history; false from a service that predates them.
+    #[serde(default)]
+    pub clips_copy_here: bool,
 }
 
 fn default_limit_gb() -> u32 {

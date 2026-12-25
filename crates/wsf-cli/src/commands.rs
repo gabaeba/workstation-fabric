@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use wsf_core::audio::{AudioConfig, AudioSource, Destination};
-use wsf_core::clip::{ClipInfo, ClipKind, ClipState};
+use wsf_core::clip::{ClipInfo, ClipKind, ClipState, going_line};
 use wsf_core::context::{
     Action, Change, ContextAction, ContextId, ContextReport, DeviceOutcome, Difference, ItemReport,
     KeepVolume, Playing, Shown, counts,
@@ -465,7 +465,8 @@ fn describe_clip(node: &Node, clip: &ClipInfo) -> String {
     line
 }
 
-const CLIPBOARD_USAGE: &str = "usage: clipboard | clipboard copy <n> | cancel <n> | clear";
+const CLIPBOARD_USAGE: &str =
+    "usage: clipboard | clipboard copy <n> [here | to <device>[,<device>...]] | cancel <n> | clear";
 
 /// `clipboard ...`
 async fn clipboard(out: &mut String, node: &Node, args: &[&str]) -> Result<()> {
@@ -480,6 +481,21 @@ async fn clipboard(out: &mut String, node: &Node, args: &[&str]) -> Result<()> {
             }
         }
         ["copy", n] => node.copy_clip(n.parse().context(CLIPBOARD_USAGE)?).await?,
+        ["copy", n, "here"] => {
+            node.copy_clip_here(n.parse().context(CLIPBOARD_USAGE)?)
+                .await?;
+            say!(out, "copied on this device only");
+        }
+        ["copy", n, "to", devices] => {
+            let id = n.parse().context(CLIPBOARD_USAGE)?;
+            let devices: Result<Vec<DeviceId>, _> =
+                devices.split(',').map(|d| node.resolve(d)).collect();
+            let going = node.copy_clip_to(id, &devices?).await?;
+            say!(out, "copied on this device");
+            for device in going {
+                say!(out, "{}", going_line(&device, &peer_name(node, device)));
+            }
+        }
         ["cancel", n] => node.cancel_clip(n.parse().context(CLIPBOARD_USAGE)?)?,
         ["clear"] => {
             let n = node.clear_clips();

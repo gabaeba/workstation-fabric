@@ -244,6 +244,13 @@ pub static TOPICS: [Topic; 12] = [
         ],
         stuck: &[
             (
+                msg!("An older copy did not reach the other computer"),
+                msg!(
+                    "“Copy here” in the list under Clipboard puts it on this computer only. Click the \
+                     arrow beside it, then “Copy and share”."
+                ),
+            ),
+            (
                 msg!("A folder does not paste"),
                 msg!("Folders are not shared. Compress it into one file first."),
             ),

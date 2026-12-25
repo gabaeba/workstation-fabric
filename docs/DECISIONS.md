@@ -2897,7 +2897,7 @@ device that receives it. Amends D35 and D65.
 - Files from a peer are never sent on, not even when they are copied again: a
   path that comes back spelled differently must not start a loop.
 
-## D77. The clipboard history is in memory only (2026-12-22)
+## D77. The clipboard history is in memory only (2026-12-22, copying again amended by D94)
 
 The Clipboard page lists the last 50 copies and copies one again.
 
@@ -3457,3 +3457,38 @@ screen of it here.
 
 Rejected: saving everywhere and removing the others afterwards, which asks them first; checking
 the devices that the setup uses, which is the case the choice is for.
+
+## D94. An older copy stays here unless it is shared on purpose (2026-12-25)
+
+Decided on 2026-12-25. Copying an entry of the history again made it a copy of this device,
+which went to every device that shared the clipboard at that moment (D77). Hours after
+something was copied that can be another audience than the one it was copied for.
+
+1. **"Copy here" is what the page offers first.** `Node::copy_clip_here` writes this device's
+   clipboard and nothing else. The clip is marked as here only, by the hash of its content and
+   of its text alone, so that the watcher does not send it when a clipboard manager writes it
+   again, also without its formatting, or when Linux moves the change counter after the write.
+   Without the mark an earlier delivery that failed would let it go out. Other content that is
+   read or written ends the mark. A clip that began to arrive before does not replace it, and
+   copies already on their way to others go on.
+2. **Sharing an older copy is a second step with names.** "Copy and share" lists the devices
+   that share the clipboard now. `Node::copy_clip_to` takes these devices and refuses, before
+   anything is written, unless they are exactly the ones it is shared with then. The send goes
+   to those of them that still share: one that left meanwhile is left out, one that joined
+   gets nothing.
+3. **Other names have to be accepted.** If the devices change while the names are on the
+   screen, the new ones show and the button works only after "Use these devices", so that a
+   click that was on its way does not send to a device nobody looked at.
+4. **Files that another device sent stay here**, as before: "Copy here" pastes them, sharing is
+   not offered and the service refuses it.
+5. **What is copied in apps is shared as before.** One line under the list says so and to whom.
+6. **`clipboard copy <n>` keeps its meaning**, because scripts use it. `here` and `to` choose.
+   `clips_copy_here` in the snapshot says that the service knows them; with an older one the
+   page has "Copy", which shares.
+
+A consequence: after "Copy here", the same content copied again in an app is not sent either,
+until something else was copied or it is shared from the history. It is the same with content
+that came from another device (D35).
+
+What this cannot do: take back what was sent before, or keep other software from syncing the
+system's clipboard.

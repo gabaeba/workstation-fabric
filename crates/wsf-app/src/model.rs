@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use wsf_core::audio::{AudioSource, Destination, VirtualMicrophone};
 use wsf_core::clip::{
-    ClipInfo, ClipKind, ClipPeer, ClipProblem, ClipState, MAX_CLIP_BYTES, MAX_CLIP_FILES,
+    ClipInfo, ClipKind, ClipPeer, ClipProblem, ClipState, MAX_CLIP_BYTES, MAX_CLIP_FILES, is_going,
 };
 use wsf_core::context::{
     self, Action, ContextAction, ContextItem, ContextPlan, ContextReport, DeviceOutcome,
@@ -233,8 +233,16 @@ pub enum Command {
     CancelTransfer(u32),
     /// Forget the finished transfers.
     ClearTransfers,
-    /// Put a copy of the history on the clipboard again.
+    /// Put a copy of the history on the clipboard again, and send it to every
+    /// device that shares it: all that an older service can.
     CopyClip(u32),
+    /// The same for this device alone.
+    CopyClipHere(u32),
+    /// The same for these devices too, if they are the ones that share it.
+    CopyClipTo {
+        id: u32,
+        devices: Vec<DeviceId>,
+    },
     CancelClip(u32),
     /// Forget the clipboard history.
     ClearClips,
@@ -380,10 +388,7 @@ impl Command {
                 with: Some(devices),
             } => match devices.is_empty() {
                 true => format!("context save-here {name}"),
-                false => {
-                    let ids: Vec<String> = devices.iter().map(ToString::to_string).collect();
-                    format!("context save-with {} {name}", ids.join(","))
-                }
+                false => format!("context save-with {} {name}", ids(devices)),
             },
             Command::ContextUpdate(id) => format!("context update {id}"),
             Command::ContextSwitch(id) => format!("context switch {id}"),
@@ -434,12 +439,22 @@ impl Command {
             Command::CancelTransfer(id) => format!("file cancel {id}"),
             Command::ClearTransfers => "file clear".into(),
             Command::CopyClip(id) => format!("clipboard copy {id}"),
+            Command::CopyClipHere(id) => format!("clipboard copy {id} here"),
+            Command::CopyClipTo { id, devices } => {
+                format!("clipboard copy {id} to {}", ids(devices))
+            }
             Command::CancelClip(id) => format!("clipboard cancel {id}"),
             Command::ClearClips => "clipboard clear".into(),
             Command::FilesFolder(path) => format!("file folder \"{path}\""),
             Command::FilesLimit(gb) => format!("file limit {gb}"),
         }
     }
+}
+
+/// Devices as the console takes several.
+fn ids(devices: &[DeviceId]) -> String {
+    let ids: Vec<String> = devices.iter().map(ToString::to_string).collect();
+    ids.join(",")
 }
 
 /// What a tray menu item does.
@@ -2352,26 +2367,33 @@ fn setup_words(s: &Snapshot) -> String {
     }
 }
 
-/// The line that saves this setup as a new context on `chosen`, or why the
-/// typed name cannot be one here.
-pub fn save_command(
+/// [`name_command`] with what it needs of the snapshot: a name that no other
+/// context has here, because the service's refusal comes after the field is gone,
+/// and for a new context the devices that save with this one.
+pub fn typed_command(
     s: &Snapshot,
+    name_for: &NameFor,
     text: &str,
     chosen: &[DeviceId],
 ) -> Result<Command, &'static str> {
-    let command = name_command(&NameFor::Save, text)?;
-    let Command::ContextSave { name, .. } = command else {
-        return Ok(command);
+    let mut command = name_command(name_for, text)?;
+    let (name, own) = match &command {
+        Command::ContextSave { name, .. } => (name, None),
+        Command::ContextRename { id, name } => (name, Some(id)),
+        _ => return Ok(command),
     };
     let lower = name.to_lowercase();
-    if s.contexts.iter().any(|c| c.name.to_lowercase() == lower) {
+    let mut others = s.contexts.iter().filter(|c| Some(&c.id) != own);
+    if others.any(|c| c.name.to_lowercase() == lower) {
         return Err(tr!("Another context here has this name."));
     }
-    if s.contexts.len() >= MAX_CONTEXTS {
-        return Err(tr!("There are 32 contexts already. Delete one first."));
+    if let Command::ContextSave { with, .. } = &mut command {
+        if s.contexts.len() >= MAX_CONTEXTS {
+            return Err(tr!("There are 32 contexts already. Delete one first."));
+        }
+        *with = s.context_save_with.then(|| members(s, chosen).collect());
     }
-    let with = s.context_save_with.then(|| members(s, chosen).collect());
-    Ok(Command::ContextSave { name, with })
+    Ok(command)
 }
 
 /// What the Contexts page says while `command`, sent from the app, waits for
@@ -4615,7 +4637,10 @@ pub struct ClipRow {
     /// Why it did not get somewhere, a line each.
     pub problems: Vec<String>,
     pub when: String,
+    /// "Copy here", or "Copy" where the service sends it on as well.
     pub copy: Option<Command>,
+    /// It can also go to the devices that share the clipboard now.
+    pub share: bool,
     pub thumbnail: bool,
 }
 
@@ -4707,8 +4732,147 @@ fn clip_row(s: &Snapshot, c: &ClipInfo, now: &Now, os: &str) -> ClipRow {
         detail: parts.join(" · "),
         problems,
         when: now.label(c.at_ms),
-        copy: c.can_copy.then_some(Command::CopyClip(c.id)),
+        copy: c.can_copy.then_some(match s.clips_copy_here {
+            true => Command::CopyClipHere(c.id),
+            false => Command::CopyClip(c.id),
+        }),
+        share: ClipPanel::of(s, c.id).is_some(),
         thumbnail: c.thumbnail,
+    }
+}
+
+/// The devices the clipboard is shared with now.
+fn sharing_now(s: &Snapshot) -> Vec<DeviceId> {
+    let shared = paired_in_order(s).into_iter();
+    let shared = shared.filter(|p| p.clipboard_shared);
+    shared.map(|p| p.peer.id).collect()
+}
+
+/// "Copy and share" of an entry, open under it: who would get the copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipPanel {
+    pub id: u32,
+    pub to: Vec<DeviceId>,
+    /// Other devices share now than when it was last looked at.
+    pub changed: bool,
+}
+
+impl ClipPanel {
+    /// `None` for an entry that can go to nobody: its content is gone, it holds
+    /// files that another device sent, or no device shares the clipboard.
+    pub fn of(s: &Snapshot, id: u32) -> Option<ClipPanel> {
+        let clip = s.clips.iter().find(|c| c.id == id)?;
+        let received = clip.kind == ClipKind::Files && clip.from.is_some();
+        let to = sharing_now(s);
+        (s.clips_copy_here && clip.can_copy && !received && !to.is_empty()).then_some(ClipPanel {
+            id,
+            to,
+            changed: false,
+        })
+    }
+
+    /// The panel with the devices of a newer snapshot.
+    pub fn follow(&self, s: &Snapshot) -> Option<ClipPanel> {
+        let now = ClipPanel::of(s, self.id)?;
+        let same = now.to.len() == self.to.len() && now.to.iter().all(|id| self.to.contains(id));
+        match same {
+            true => Some(self.clone()),
+            false => Some(ClipPanel {
+                changed: true,
+                ..now
+            }),
+        }
+    }
+
+    pub fn share(&self) -> Command {
+        Command::CopyClipTo {
+            id: self.id,
+            devices: self.to.clone(),
+        }
+    }
+
+    pub fn title(&self) -> String {
+        trn!(
+            "Copy here and share with 1 device",
+            "Copy here and share with {n} devices",
+            n = self.to.len()
+        )
+    }
+
+    pub fn names(&self, s: &Snapshot) -> String {
+        let names: Vec<String> = self.to.iter().map(|id| label_of(s, id)).collect();
+        names.join(tr!("list|, "))
+    }
+}
+
+/// A device's name, told from another one with the same.
+fn label_of(s: &Snapshot, id: &DeviceId) -> String {
+    let peer = s.peers.iter().find(|p| p.peer.id == *id);
+    peer.map_or_else(|| id.short(), |p| peer_label(s, p))
+}
+
+/// Whether `line` is one of the two that say who gets a copy of the history.
+/// What it became stands under the entry, not in a message.
+pub fn is_clip_line(line: &str) -> bool {
+    line.starts_with("clipboard copy ") && line.split(' ').count() > 3
+}
+
+/// What the service did with a copy of the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopiedClip {
+    pub id: u32,
+    /// The devices it was asked to go to, and those it went to.
+    pub asked: Vec<DeviceId>,
+    pub went: Vec<DeviceId>,
+}
+
+impl CopiedClip {
+    /// From the service's answer to the line for `asked`.
+    pub fn from_answer(id: u32, asked: Vec<DeviceId>, answer: &str) -> CopiedClip {
+        let went = asked.iter().copied().filter(|d| is_going(answer, d));
+        CopiedClip {
+            id,
+            went: went.collect(),
+            asked,
+        }
+    }
+
+    pub fn text(&self, s: &Snapshot, os: &str) -> String {
+        let kind = device_kind(os);
+        let names: Vec<String> = self.went.iter().map(|id| label_of(s, id)).collect();
+        match (self.asked.is_empty(), names.is_empty()) {
+            (true, _) => tr!(
+                "Copied on this {kind} only. Other clipboards are unchanged.",
+                kind
+            ),
+            (false, false) => tr!(
+                "Copied here and on its way to {names}.",
+                names = i18n::list(&names)
+            ),
+            (false, true) => tr!(
+                "Copied on this {kind} only: none of them shares the clipboard any more.",
+                kind
+            ),
+        }
+    }
+}
+
+/// That "Copy here" changes nothing for what is copied in other apps.
+pub fn apps_text(s: &Snapshot) -> Option<String> {
+    let shared = sharing_now(s);
+    let names: Vec<String> = shared.iter().map(|id| label_of(s, id)).collect();
+    match names.len() {
+        _ if !s.clips_copy_here => None,
+        0 => None,
+        1..=3 => Some(tr!(
+            "What you copy in your apps still goes to {names}.",
+            names = i18n::list(&names)
+        )),
+        n => Some(trn!(
+            "What you copy in your apps still goes to 1 device.",
+            "What you copy in your apps still goes to {n} devices.",
+            n
+        )),
     }
 }
 
@@ -5691,6 +5855,7 @@ pub(crate) mod tests {
             files_limit_gb: 4,
             files: true,
             clips: Vec::new(),
+            clips_copy_here: true,
         }
     }
 
@@ -6630,7 +6795,7 @@ pub(crate) mod tests {
         assert_eq!(form.note, None);
 
         let line = |s: &Snapshot, name, chosen: &[DeviceId]| {
-            save_command(s, name, chosen).map(|c| c.line())
+            typed_command(s, &NameFor::Save, name, chosen).map(|c| c.line())
         };
         assert_eq!(
             line(&s, " Late  calls ", &[]),
@@ -6646,6 +6811,16 @@ pub(crate) mod tests {
             Err("Another context here has this name.")
         );
         assert_eq!(line(&s, " ", &[]), Err("Type a name."));
+        // Nor may a new name be one that is here; its own in capitals is fine.
+        let rename = |name| {
+            let command = typed_command(&s, &NameFor::Rename(CTX2.into()), name, &[]);
+            command.map(|c| c.line())
+        };
+        assert_eq!(rename("WORK"), Err("Another context here has this name."));
+        assert_eq!(
+            rename("GAMING"),
+            Ok(format!("context rename {CTX2} GAMING"))
+        );
 
         // The most that a context can name, this device included, is 16.
         let mut many = s.clone();
@@ -8047,7 +8222,12 @@ pub(crate) mod tests {
 
     /// A copy of 2.1 MB an hour ago, here or `from` a device, with its ways to
     /// the Mac.
-    fn clip(id: u32, kind: ClipKind, from: Option<u8>, states: &[ClipState]) -> ClipInfo {
+    pub(crate) fn clip(
+        id: u32,
+        kind: ClipKind,
+        from: Option<u8>,
+        states: &[ClipState],
+    ) -> ClipInfo {
         let way = |state: &ClipState| ClipPeer {
             peer: DeviceId([MAC; 32]),
             state: *state,
@@ -8161,6 +8341,95 @@ pub(crate) mod tests {
         assert_eq!(cancel.as_deref(), Some("clipboard cancel 6"));
         assert_eq!(Command::CopyClip(6).line(), "clipboard copy 6");
         assert_eq!(Command::ClearClips.line(), "clipboard clear");
+    }
+
+    /// Who gets an old copy is what is on the screen: only what can go is offered,
+    /// and other devices than before have to be looked at first.
+    #[test]
+    fn an_old_copy_names_the_devices_it_goes_to() {
+        let (mac, linux) = (DeviceId([MAC; 32]), DeviceId([LINUX; 32]));
+        let mut s = snapshot(vec![peer(MAC, "Mac", true), peer(LINUX, "Box", true)]);
+        s.clips = vec![
+            clip(4, ClipKind::Text, Some(MAC), &[ClipState::Pasted]),
+            clip(3, ClipKind::Files, Some(MAC), &[ClipState::Pasted]),
+            clip(2, ClipKind::Files, None, &[ClipState::Pasted]),
+            ClipInfo {
+                can_copy: false,
+                ..clip(1, ClipKind::Text, None, &[ClipState::Pasted])
+            },
+        ];
+        let rows = |s: &Snapshot| -> Vec<(Option<String>, bool)> {
+            let rows = clip_rows(s, &noon(), "windows").into_iter();
+            rows.map(|r| (r.copy.map(|c| c.line()), r.share)).collect()
+        };
+        let here = |id| Some(format!("clipboard copy {id} here"));
+        let nobody = [
+            (here(4), false),
+            (here(3), false),
+            (here(2), false),
+            (None, false),
+        ];
+        assert_eq!(rows(&s), nobody);
+        assert_eq!(apps_text(&s), None);
+
+        s.peers[0].clipboard_shared = true;
+        let offered = [
+            (here(4), true),
+            (here(3), false),
+            (here(2), true),
+            (None, false),
+        ];
+        assert_eq!(rows(&s), offered, "files of another device stay here");
+        assert_eq!(
+            apps_text(&s).as_deref(),
+            Some("What you copy in your apps still goes to Mac.")
+        );
+        let panel = ClipPanel::of(&s, 4).unwrap();
+        assert_eq!(panel.share().line(), format!("clipboard copy 4 to {mac}"));
+        assert_eq!(panel.follow(&s), Some(panel.clone()));
+
+        // One joins: it is named, and has to be looked at.
+        s.peers[1].clipboard_shared = true;
+        let both = panel.follow(&s).unwrap();
+        assert!(both.changed);
+        assert_eq!(both.names(&s), "Box, Mac");
+        assert_eq!(
+            both.share().line(),
+            format!("clipboard copy 4 to {linux},{mac}")
+        );
+        // Back to the first: still not what was looked at last.
+        s.peers[1].clipboard_shared = false;
+        assert!(both.follow(&s).unwrap().changed);
+        s.peers[0].clipboard_shared = false;
+        assert_eq!(both.follow(&s), None);
+
+        // What it says comes from the answer, not from what was asked for.
+        use wsf_core::clip::going_line;
+        let text = |asked: &[DeviceId], answer: &str| {
+            CopiedClip::from_answer(4, asked.to_vec(), answer).text(&s, "windows")
+        };
+        assert_eq!(
+            text(&[], "copied on this device only"),
+            "Copied on this PC only. Other clipboards are unchanged."
+        );
+        let answer = format!("copied on this device\n{}\n", going_line(&linux, "Box"));
+        assert_eq!(
+            text(&[mac, linux], &answer),
+            "Copied here and on its way to Box."
+        );
+        // A device can have any name.
+        let tricky = going_line(&linux, &format!("on its way to {} Mac", mac.short()));
+        assert_eq!(
+            text(&[mac, linux], &tricky),
+            "Copied here and on its way to Box."
+        );
+        assert!(text(&[mac], "copied on this device").contains("none of them"));
+
+        // An older service copies as it always did.
+        s.peers[0].clipboard_shared = true;
+        s.clips_copy_here = false;
+        assert_eq!(rows(&s)[0], (Some("clipboard copy 4".into()), false));
+        assert_eq!(apps_text(&s), None);
     }
 
     #[test]
@@ -8847,7 +9116,7 @@ pub(crate) mod tests {
         let ways = file_rows(s, &noon(), os).into_iter();
         let ways = ways.chain(clips_in_progress(s, &noon()));
         all.extend(of!(ways, r => r.key, r.warn, r.progress, r.cancel, r.incoming));
-        all.extend(of!(clip_rows(s, &noon(), os), r => r.kind, r.problems.len(), r.copy));
+        all.extend(of!(clip_rows(s, &noon(), os), r => r.kind, r.problems.len(), r.copy, r.share));
         all
     }
 

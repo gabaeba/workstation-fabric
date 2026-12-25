@@ -11,6 +11,11 @@ publish a version without a section in this file.
 - **Contexts** shows what a switch does before you switch: choose a context, and the page
   draws the monitors as it leaves them and lists what changes on this computer, from what
   to what, and which programs run then. Nothing changes until you press the button.
+- **Copy here** on the Clipboard page puts an older copy on this computer only. The arrow
+  beside it names the devices that share the clipboard, and **Copy and share** sends the
+  copy to them. If other devices share by then, nothing is sent until you saw their names.
+- `clipboard copy <n> here` and `clipboard copy <n> to <device>[,<device>...]` do the same
+  on the command line. `clipboard copy <n>` still sends it to every device that shares.
 - **Save current setup** asks who saves. At first only this computer does; select others
   to have them save and switch their own setups too. A computer whose screen or sound you
   use here need not be selected. One that refuses or goes offline stays in the context, and
@@ -27,6 +32,8 @@ publish a version without a section in this file.
 - **Contexts** has one page for the chosen context instead of a card for each. Update,
   Rename and Delete are under **More**, which says what an update saves and which
   computers it asks. All settings and actions are under **Saved settings and actions**.
+- Copying an entry of the Clipboard page again no longer sends it to other computers. What
+  you copy in your apps is shared as before.
 - Saving in the app no longer asks every connected computer.
 - After a save the new context shows, with who saved it. The active context stays.
 - The result of the last switch says on which computers it was not applied, and how to

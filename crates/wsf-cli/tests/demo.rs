@@ -578,6 +578,12 @@ fn two_nodes_pair_ping_restart_unpair() {
     a.send("keymap");
     a.expect(&format!("{b_short} beta 3 keys changed, fkeys plain"));
 
+    // Both forms are understood; there is no such copy.
+    for form in ["here".to_string(), format!("to {b_short}")] {
+        a.send(&format!("clipboard copy 7 {form}"));
+        a.expect("error: configuration error: clip 7 is not kept any more");
+    }
+
     // Only this device, then named with it; the names have several words.
     a.send("context save-here On my own");
     a.expect("saving context On my own");

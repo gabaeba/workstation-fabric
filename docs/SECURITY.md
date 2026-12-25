@@ -71,7 +71,7 @@ has not been audited by a third party.
 | A paired peer exhausting this device with streams | At most 4 streams to a peer and 8 in total; the codec list of a request is cut to 32 entries |
 | A paired peer reading what is copied here | The clipboard goes to a peer only while this device allows it (`allow_clipboard`, off by default, never granted by pairing) and the peer announced that it allows this device too. Content that an app marks as private is never sent |
 | A paired peer pushing content onto the clipboard | The receiver writes only what comes from a peer it allows at that moment. Every size is checked against its limit before and exactly as announced afterwards; text and HTML must be UTF-8, and an image must decode as PNG, in safe Rust, with its pixel count checked before memory is taken. A clip with files also needs `allow_files`; its files go only into a folder of the clip in the node home. See "Shared clipboard" |
-| Clipboard content relayed between devices | What was written here from a peer is never sent on, neither back nor to a third device: this node's own change of the clipboard is not read, a hash of the last clip received or sent is compared, and files in the folder of received ones are never sent |
+| Clipboard content relayed between devices | What was written here from a peer is never sent on, neither back nor to a third device: this node's own change of the clipboard is not read, a hash of the last clip received or sent is compared, and files in the folder of received ones are never sent. A clip from a peer goes on only if the user shares it from the history, to devices named there (D94) |
 | A paired peer writing files onto this device | Receiving needs the per-peer `allow_files` permission, off by default and never granted by pairing. Offers without it are refused `NotAllowed` before anything is created. Files go only into the receiving folder, under a leaf name the receiver makes itself, never over an existing file, never executable, marked as downloaded where the OS has a mark, and never opened. See "File transfer" |
 | A paired peer filling the disk or lying about a file | A largest file setting (4 GB by default), at least 2 GB left free after the files still arriving, one file at a time per peer and 4 in all, 30 s without data fails; more or fewer bytes than offered fail; partial files are always deleted |
 | A peer probing the receiving folder | Replies carry a small reason, never the saved name, a path or an error text |
@@ -483,6 +483,13 @@ first 200 characters of a text, up to 5 file names, and a thumbnail of an
 image. Any program of that user can read the clipboard itself, but the history
 reaches further back. "Clear" empties it. Content marked private never enters
 it, and nothing is added while no device shares the clipboard.
+
+An entry copied again in the app goes to nobody (D94): it is written to this
+device's clipboard and marked, so that it is not sent when it is read there
+again. It goes to other devices only with "Copy and share", which names them,
+and the service refuses it, before anything is written, unless the names are
+exactly the devices the clipboard is shared with then. `clipboard copy <n>` on
+the command line sends it to all of them, as it always did.
 
 ### macOS
 

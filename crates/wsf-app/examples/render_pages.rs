@@ -33,7 +33,7 @@ mod linux {
     use wsf_app::appearance::{Corners, Density, Mode, Role, parse_hex};
     use wsf_app::bridge::{Bridge, FromService, ServiceState};
     use wsf_app::i18n;
-    use wsf_app::model::{self, Now, Updates};
+    use wsf_app::model::{self, Command, Now, Updates};
     use wsf_app::ui::{MainWindow, Page, Store};
     use wsf_core::audio::{AudioSource, Destination, VirtualMicrophone};
     use wsf_core::clip::{
@@ -303,6 +303,7 @@ mod linux {
             files_limit_gb: 4,
             files: true,
             clips: clips(mac, linux),
+            clips_copy_here: true,
         }
     }
 
@@ -1420,6 +1421,36 @@ estimated: network one way 1.4 ms (half the round trip), capture to presented 12
                 1100.,
                 &path,
             );
+            // "Copy and share" open, as it opens and after a second device joined, and
+            // what was copied here only; an older service.
+            let mut two = fixture(false);
+            two.peers[1].clipboard_shared = true;
+            let mut older = fixture(false);
+            older.clips_copy_here = false;
+            for (name, snapshot, changed) in [
+                ("share", fixture(false), Some(false)),
+                ("changed", two, Some(true)),
+                ("copied", fixture(false), None),
+                ("older", older, None),
+            ] {
+                let path = dir.join(format!("clipboard-{name}-{theme}.png"));
+                let copied = |s: &mut Store| {
+                    if name == "copied" {
+                        s.run(&Command::CopyClipHere(8));
+                        s.apply(FromService::Reply {
+                            line: Command::CopyClipHere(8).line(),
+                            result: Ok("copied on this device only".into()),
+                        });
+                    }
+                };
+                let open = |view: &mut MainWindow, cx: &mut gpui::Context<MainWindow>| {
+                    if let Some(changed) = changed {
+                        view.open_clip(8, changed, cx);
+                    }
+                };
+                let page = Page::Clipboard;
+                render_with(&mut cx, snapshot, page, dark, copied, open, 1250., &path);
+            }
             // The Devices page down to the contexts permission.
             let path = dir.join(format!("devices-full-{theme}.png"));
             render(

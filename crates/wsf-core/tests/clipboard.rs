@@ -30,6 +30,8 @@ struct Board {
     /// The node read the counter after its last write, so what comes now is
     /// another program's change.
     settled: bool,
+    /// Runs once, during the next write.
+    during_write: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A clipboard the test controls. Clones share one board.
@@ -62,6 +64,13 @@ impl Fake {
             board.reads
         };
         self.wait_read_after(reads).await;
+    }
+
+    /// Waits until the watcher came back after the last read: whatever it sends
+    /// because of that is on its way by then.
+    async fn wait_polls(&self) {
+        let touched = self.board().touched;
+        self.wait("three polls", |b| b.touched >= touched + 3).await;
     }
 
     /// The texts of what the node wrote.
@@ -134,6 +143,10 @@ impl Clipboard for Fake {
     }
 
     fn write(&mut self, clip: &Clip) -> wsf_core::Result<()> {
+        let during = self.board().during_write.take();
+        if let Some(during) = during {
+            during();
+        }
         {
             let mut board = self.board();
             board.counter += 1;
@@ -214,8 +227,7 @@ async fn text_flows_both_ways_only_while_both_allow() {
     wait_shared(&mut eb, a.id(), true).await;
     assert!(a.peers()[0].clipboard_shared && b.peers()[0].clipboard_shared);
     // Long enough for the watcher to have read and sent an older copy.
-    let touched = fa.board().touched;
-    fa.wait("three polls", |b| b.touched >= touched + 3).await;
+    fa.wait_polls().await;
 
     // Only copies made after sharing started go out, in both directions,
     // and each is written once.
@@ -685,8 +697,13 @@ async fn received_files_go_when_nothing_can_paste_them_any_more() {
     assert!(second.exists(), "it can still be copied again");
     // Copied again it is pasteable here, and goes to nobody.
     let id = pair.b.clips()[1].id;
+    let error = pair.b.copy_clip_to(id, &[pair.a.id()]).await.unwrap_err();
+    assert!(error.to_string().contains("are not sent on"), "{error}");
+    assert_eq!(pair.fb.board().written.len(), 4, "nothing was copied");
     pair.b.copy_clip(id).await.unwrap();
     assert!(pair.fb.nth(4).await.files == [second.clone()]);
+    pair.b.copy_clip_here(id).await.unwrap();
+    assert!(pair.fb.nth(5).await.files == [second.clone()]);
     assert_eq!(pair.b.clips()[0].id, id);
     copy_arrives(&pair.fb, &pair.fa, "from b").await;
     assert_eq!(pair.fa.written(), ["from b"]);
@@ -711,6 +728,146 @@ async fn a_text_copied_again_from_the_history_is_shared_like_a_new_one() {
     assert_eq!(pair.b.clips().len(), 2);
     assert!(pair.b.copy_clip(99).await.is_err());
     pair.stop().await;
+}
+
+/// What a user copies again for this device alone must not leave it: not when
+/// the counter moves again after the write, not when a clipboard manager writes
+/// it again without its formatting, and not because an earlier delivery failed.
+#[tokio::test]
+async fn a_copy_for_this_device_alone_is_never_sent() {
+    let pair = Pair::new(false, false).await;
+    pair.fa.copy_clip(files([pair.file("a.txt", b"a")]));
+    let refused = ClipState::Failed(ClipProblem::FilesNotAllowed);
+    assert_eq!(ended(&pair.a).await, refused);
+    // It would arrive now, if it were sent again.
+    let peer = pair.a.id();
+    pair.b.set_allow(peer, Capability::Files, true).unwrap();
+    copy_arrives(&pair.fa, &pair.fb, "words").await;
+    let id = pair.a.clips()[1].id;
+
+    pair.a.copy_clip_here(id).await.unwrap();
+    assert_eq!(pair.fa.board().written.len(), 1);
+    for _ in 0..2 {
+        pair.fa.set_again(|_| {}).await;
+        pair.fa.wait_polls().await;
+        // Any new delivery would take the place of this one.
+        let entry = pair.a.clips().remove(0);
+        assert_eq!((entry.id, entry.peers[0].state), (id, refused));
+    }
+    copy_arrives(&pair.fa, &pair.fb, "other").await;
+    assert_eq!(pair.fb.written(), ["words", "other"]);
+    // After other content it is a copy like any other.
+    pair.fa.copy_clip(files([pair.source.join("a.txt")]));
+    assert_eq!(pair.fb.nth(2).await.files.len(), 1);
+
+    // The same for a text that came from the peer.
+    pair.fa.copy_clip(formatted("private"));
+    pair.fb.wait_written("private").await;
+    ended(&pair.b).await;
+    copy_arrives(&pair.fa, &pair.fb, "newer").await;
+    ended(&pair.b).await;
+    let clips = pair.b.clips();
+    let private = clips.iter().find(|c| c.preview == "private").unwrap().id;
+    pair.b.copy_clip_here(private).await.unwrap();
+    assert_eq!(pair.b.clips()[0].id, private, "it is the newest here");
+    pair.fb
+        .set_again(|clip| *clip = Clip::text("private"))
+        .await;
+    pair.fb.wait_polls().await;
+    let own = |c: &ClipInfo| c.from.is_none();
+    assert!(!pair.b.clips().iter().any(own), "no copy of b's own");
+    copy_arrives(&pair.fb, &pair.fa, "from b").await;
+    assert_eq!(pair.fa.board().written.len(), 2, "its own and b's");
+    let private = pair.b.clips().into_iter().find(|c| c.id == private);
+    assert_eq!(private.unwrap().from, Some(pair.a.id()), "still the peer's");
+    assert!(pair.a.copy_clip_here(99).await.is_err());
+    pair.stop().await;
+}
+
+/// Neither may an older clip that still arrives replace it, nor may it stop a
+/// copy that is on its way out.
+#[tokio::test]
+async fn a_copy_for_this_device_alone_stays_and_stops_nothing() {
+    let raw = Raw::new(4).await;
+    raw.fb.copy("mine");
+    let mine = newest(&raw.b, "mine", |c| !c.peers.is_empty()).await;
+    assert!(mine.peers[0].state.is_running());
+    let (reply, mut send, mut recv) = raw.offer(vec![ClipPart::Text { size: 5 }]).await;
+    assert_eq!(reply, ClipReply::Accepted);
+    raw.b.copy_clip_here(mine.id).await.unwrap();
+    let now = raw.b.clips().remove(0);
+    assert_eq!(now.id, mine.id);
+    assert!(now.peers[0].state.is_running());
+    send.write_all(b"older").await.unwrap();
+    send.finish().unwrap();
+    let done: ClipDone = read_frame(&mut recv).await.unwrap();
+    assert_eq!(done, ClipDone::Kept);
+    assert_eq!(raw.fb.written(), ["mine"]);
+    raw.b.shutdown().await;
+}
+
+/// A copy of the history goes to the devices the user saw, or to nobody: not to
+/// one that joined since, and not to one that left while it was written.
+#[tokio::test]
+async fn an_old_copy_goes_only_to_the_devices_that_were_seen() {
+    let ids = ["clip-a", "clip-b", "clip-c"].map(new_home);
+    let [(a_home, a_id), (b_home, b_id), (c_home, c_id)] = ids;
+    let (b, fb) = start(b_home, "clip-b", &[a_id], &[]).await;
+    let (c, fc) = start(c_home, "clip-c", &[a_id], &[]).await;
+    let dial = [b.local_addr(), c.local_addr()];
+    let (a, fa) = start(a_home, "clip-a", &[b_id, c_id], &dial).await;
+    let a = Arc::new(a);
+    let mut events = a.subscribe();
+    for (peer, id) in [(&b, b_id), (&c, c_id)] {
+        ready(&a, id).await;
+        ready(peer, a_id).await;
+        set(peer, a_id, true);
+    }
+    set(&a, b_id, true);
+    wait_shared(&mut events, b_id, true).await;
+    copy_arrives(&fa, &fb, "old").await;
+    copy_arrives(&fa, &fb, "new").await;
+    let old = a.clips()[1].id;
+
+    let refused = async |devices: &[DeviceId], why: &str| {
+        let error = a.copy_clip_to(old, devices).await.unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert!(!error.contains("old"), "no content in it: {error}");
+    };
+    refused(&[], "no device").await;
+    refused(&[c_id], "changed").await;
+    refused(&[b_id, c_id], "changed").await;
+    set(&a, c_id, true);
+    wait_shared(&mut events, c_id, true).await;
+    refused(&[b_id], "changed").await;
+    assert!(
+        fa.board().written.is_empty(),
+        "refused before it is written"
+    );
+
+    // Also after it was copied for this device alone.
+    a.copy_clip_here(old).await.unwrap();
+    let both = [b_id, c_id];
+    let mut went = a.copy_clip_to(old, &both).await.unwrap();
+    went.sort();
+    let mut wanted = both.to_vec();
+    wanted.sort();
+    assert_eq!(went, wanted);
+    fc.wait_written("old").await;
+    fb.wait("it again", |b| b.settled && b.written.len() == 3)
+        .await;
+
+    // The permission is withdrawn between the check and the send.
+    let deny = a.clone();
+    fa.board().during_write = Some(Box::new(move || set(&deny, b_id, false)));
+    let new = a.clips()[1].id;
+    assert_eq!(a.copy_clip_to(new, &both).await.unwrap(), [c_id]);
+    fc.wait_written("new").await;
+    refused(&both, "changed").await;
+    assert_eq!(fb.written(), ["old", "new", "old"]);
+    a.shutdown().await;
+    b.shutdown().await;
+    c.shutdown().await;
 }
 
 /// The largest offer there can be passes as one frame: one that does not would

@@ -7,7 +7,9 @@
 //! from the history. Content and the names of copied files never reach a log,
 //! an error, an event or a `Debug` output; logs carry kinds and byte counts at
 //! most. What was written here from a peer is never sent on, neither back nor
-//! to another peer. Everything a peer sends is untrusted.
+//! to another peer. A clip that the user copies again for this device alone is
+//! not sent either, whatever became of it before. Everything a peer sends is
+//! untrusted.
 //!
 //! Locks: the clipboard's before the state's, never the other way round.
 
@@ -55,6 +57,32 @@ pub(super) struct Local {
     /// What this node put on the clipboard last, if it has received files:
     /// they stay while they can be pasted.
     placed: Option<Arc<Content>>,
+    /// The clip the user put there for this device alone. It is never sent, also
+    /// when a clipboard manager writes it again or an earlier delivery of it
+    /// failed, until other content is read or written.
+    here_only: Option<HereOnly>,
+}
+
+/// What tells a clip again.
+struct HereOnly {
+    hash: u64,
+    /// Of its text alone: a clipboard manager may leave the formatting out.
+    text: Option<u64>,
+}
+
+impl HereOnly {
+    fn of(clip: &Clip, hash: u64) -> HereOnly {
+        let text = clip.text.clone().filter(|text| !text.is_empty());
+        let plain = text.and_then(|text| About::of(&Clip::text(text)));
+        HereOnly {
+            hash,
+            text: plain.map(|(_, hash)| hash),
+        }
+    }
+
+    fn is_same(&self, other: &HereOnly) -> bool {
+        self.hash == other.hash || (self.text.is_some() && self.text == other.text)
+    }
 }
 
 impl Local {
@@ -64,6 +92,7 @@ impl Local {
             last: None,
             seen: None,
             placed: None,
+            here_only: None,
         }
     }
 
@@ -73,6 +102,7 @@ impl Local {
         self.adapter.write(&content.clip)?;
         self.last = Some(content.hash);
         self.placed = content.folder.is_some().then(|| content.clone());
+        self.here_only = None;
         let now = self.adapter.changes();
         if let Some((_, seen)) = &mut self.seen {
             *seen = now;
@@ -196,9 +226,33 @@ impl Node {
     /// here it goes to the devices the clipboard is shared with, except files
     /// that came from one.
     pub async fn copy_clip(&self, id: u32) -> Result<()> {
+        self.blocking(move |inner| inner.copy_clip(id)).await
+    }
+
+    /// Puts clip `id` of the history on this device's clipboard and sends it to
+    /// nobody, now or when it is read there again. Copies of it that are on their
+    /// way go on.
+    pub async fn copy_clip_here(&self, id: u32) -> Result<()> {
+        self.blocking(move |inner| inner.copy_clip_here(id)).await
+    }
+
+    /// Puts clip `id` of the history on the clipboard and sends it to `devices`,
+    /// which must be exactly the ones the clipboard is shared with now: the user
+    /// saw them. Gives the ones it went to: one that stopped sharing in the
+    /// meantime is left out, and one that started gets nothing.
+    pub async fn copy_clip_to(&self, id: u32, devices: &[DeviceId]) -> Result<Vec<DeviceId>> {
+        let devices = devices.iter().copied().collect();
+        self.blocking(move |inner| inner.copy_clip_to(id, &devices))
+            .await
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Arc<Inner>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let inner = self.inner.clone();
-        let copied = self.inner.rt.spawn_blocking(move || inner.copy_clip(id));
-        (copied.await).map_err(|e| Error::Clipboard(e.to_string()))?
+        let done = self.inner.rt.spawn_blocking(move || work(&inner));
+        (done.await).map_err(|e| Error::Clipboard(e.to_string()))?
     }
 
     /// Cancels clip `id` on its way to or from every device.
@@ -389,7 +443,9 @@ impl Inner {
             None => self.joined(token, joining),
             Some(counter) => match self.read_copy(token, counter) {
                 Err(moved) => *pending = Some(moved),
-                Ok(Some(copy)) => self.share(copy),
+                Ok(Some(copy)) => {
+                    self.share(copy, None);
+                }
                 Ok(None) => {}
             },
         }
@@ -421,9 +477,18 @@ impl Inner {
         if let Some(clip) = &clip
             && self.has_received_files(clip)
         {
+            local.here_only = None;
             return Ok(None);
         }
         let read = clip.and_then(|clip| Some((About::of(&clip)?, clip)));
+        if let Some(((_, hash), clip)) = &read
+            && let Some(here) = &local.here_only
+        {
+            if here.is_same(&HereOnly::of(clip, *hash)) {
+                return Ok(None);
+            }
+            local.here_only = None;
+        }
         if let Some(((_, hash), _)) = &read
             && local.last == Some(*hash)
             && !self.lock().clipboard.history.unfinished(*hash)
@@ -456,8 +521,9 @@ impl Inner {
     }
 
     /// Adds a local copy to the history and sends it to every peer the
-    /// clipboard is shared with now. Blocking.
-    fn share(self: &Arc<Self>, copy: Copied) {
+    /// clipboard is shared with now, or to those of them in `only`. Gives the
+    /// peers it goes to. Blocking.
+    fn share(self: &Arc<Self>, copy: Copied, only: Option<&BTreeSet<DeviceId>>) -> Vec<DeviceId> {
         let Copied { clip, about, hash } = copy;
         let kind = about.kind;
         let problem = unshareable(&clip);
@@ -481,14 +547,18 @@ impl Inner {
                 let session = st.sessions.get(id)?;
                 Some((*id, session.conn.clone(), session.hello.protocol_minor))
             };
-            st.clipboard.shared.iter().filter_map(session).collect()
+            let wanted = |id: &&DeviceId| only.is_none_or(|only| only.contains(id));
+            let shared = st.clipboard.shared.iter().filter(wanted);
+            shared.filter_map(session).collect()
         };
+        let mut going = Vec::new();
         for (peer, conn, minor) in peers {
             let Some(content) = content.clone() else {
                 break;
             };
             debug!(peer = %peer.short(), ?kind, bytes = content.about.size, "sending a clip");
             let way = st.clipboard.history.send_to(peer);
+            going.push(peer);
             let inner = self.clone();
             self.rt.spawn(async move {
                 let number = way.number;
@@ -506,6 +576,7 @@ impl Inner {
             incoming: false,
             problem,
         });
+        going
     }
 
     /// [`Inner::place_clip`] on a blocking thread, and the end of its way.
@@ -526,17 +597,22 @@ impl Inner {
         state
     }
 
+    /// The content of clip `id`, if it can still be pasted. Blocking.
+    fn kept_clip(&self, id: u32) -> Result<Arc<Content>> {
+        let content = self.lock().clipboard.history.content(id);
+        let content = content.ok_or_else(|| not_kept(id))?;
+        match unshareable(&content.clip) {
+            Some(problem) => Err(Error::Config(problem.to_string())),
+            None => Ok(content),
+        }
+    }
+
     /// See [`Node::copy_clip`]. Blocking.
     fn copy_clip(self: &Arc<Self>, id: u32) -> Result<()> {
-        let content = self.lock().clipboard.history.content(id);
-        let gone = || Error::Config(format!("clip {id} is not kept any more"));
-        let content = content.ok_or_else(gone)?;
-        if let Some(problem) = unshareable(&content.clip) {
-            return Err(Error::Config(problem.to_string()));
-        }
+        let content = self.kept_clip(id)?;
         {
             let mut local = lock(&self.clipboard);
-            let local = local.as_mut().ok_or_else(gone)?;
+            let local = local.as_mut().ok_or_else(|| not_kept(id))?;
             local.write(&content)?;
             self.lock().clipboard.generation += 1;
         }
@@ -544,14 +620,48 @@ impl Inner {
             self.lock().clipboard.history.raise(id);
             return Ok(());
         }
-        // Files may have changed since.
-        let about = About::of(&content.clip).map_or(content.about.clone(), |(about, _)| about);
-        self.share(Copied {
-            clip: content.clip.clone(),
-            about,
-            hash: content.hash,
-        });
+        self.share(Copied::again(&content), None);
         Ok(())
+    }
+
+    /// See [`Node::copy_clip_here`]. Blocking.
+    fn copy_clip_here(&self, id: u32) -> Result<()> {
+        let content = self.kept_clip(id)?;
+        let mark = HereOnly::of(&content.clip, content.hash);
+        let mut local = lock(&self.clipboard);
+        let local = local.as_mut().ok_or_else(|| not_kept(id))?;
+        local.write(&content)?;
+        local.here_only = Some(mark);
+        let mut st = self.lock();
+        st.clipboard.generation += 1;
+        st.clipboard.history.raise(id);
+        Ok(())
+    }
+
+    /// See [`Node::copy_clip_to`]. Blocking.
+    fn copy_clip_to(
+        self: &Arc<Self>,
+        id: u32,
+        devices: &BTreeSet<DeviceId>,
+    ) -> Result<Vec<DeviceId>> {
+        let content = self.kept_clip(id)?;
+        let refuse = |why: &str| Err(Error::Config(why.into()));
+        if content.folder.is_some() {
+            return refuse("files that another device sent are not sent on; nothing was copied");
+        }
+        if devices.is_empty() {
+            return refuse("no device to share the copy with; nothing was copied");
+        }
+        {
+            let mut local = lock(&self.clipboard);
+            let local = local.as_mut().ok_or_else(|| not_kept(id))?;
+            if self.lock().clipboard.shared != *devices {
+                return refuse("the devices that share the clipboard changed; nothing was copied");
+            }
+            local.write(&content)?;
+            self.lock().clipboard.generation += 1;
+        }
+        Ok(self.share(Copied::again(&content), Some(devices)))
     }
 
     /// The node stops: the history goes, and with it every received file.
@@ -832,6 +942,23 @@ struct Copied {
     clip: Clip,
     about: About,
     hash: u64,
+}
+
+impl Copied {
+    /// A clip of the history as a new copy. Its files may have changed since.
+    /// Blocking.
+    fn again(content: &Content) -> Copied {
+        let about = About::of(&content.clip).map_or(content.about.clone(), |(about, _)| about);
+        Copied {
+            clip: content.clip.clone(),
+            about,
+            hash: content.hash,
+        }
+    }
+}
+
+fn not_kept(id: u32) -> Error {
+    Error::Config(format!("clip {id} is not kept any more"))
 }
 
 /// A clip from a peer that may be taken.

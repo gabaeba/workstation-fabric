@@ -1366,7 +1366,10 @@ own error text), `files_folder` (null: no receiving folder),
 (the clipboard history, newest first: number, `at_ms`, the peer it came from or
 null, kind, the first 200 characters of a text on one line, up to 5 file names
 and their count, size, width and height, each peer with its state and the bytes
-done, why it went to nobody, `can_copy` and `thumbnail`). The reply of a `run` with `file send` is `file <n>: queued for <name>`, with
+done, why it went to nobody, `can_copy` and `thumbnail`), `clips_copy_here` (the
+service knows `clipboard copy <n> here` and `clipboard copy <n> to`; false from one that
+predates them). The reply of a `run` with `clipboard copy <n> to` has a line `on its way
+to <short ID> <name>` for each device the copy goes to. The reply of a `run` with `file send` is `file <n>: queued for <name>`, with
 the transfer's number. While
 transfers run, `changed` comes at most four times a second. Fields are only
 added within a version.

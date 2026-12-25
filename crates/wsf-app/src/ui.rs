@@ -149,6 +149,13 @@ pub struct Store {
     ready: Option<Ready>,
     /// The last context operation sent from the app or the tray.
     pub context_sent: Option<model::ContextSent>,
+    /// "Copy and share" of an entry of the clipboard history, while it is open.
+    clip_panel: Option<model::ClipPanel>,
+    /// The line that copies an entry and has no answer yet, with the entry and the
+    /// devices it names.
+    copying: Option<(String, u32, Vec<DeviceId>)>,
+    /// What the last one did, for the line under its entry.
+    copied: Option<model::CopiedClip>,
     /// The tray asked for the name field of the Contexts page.
     pub save_context: bool,
     /// "Find monitors" waits for the service's answer.
@@ -199,6 +206,9 @@ impl Store {
             app_args: Vec::new(),
             ready: None,
             context_sent: None,
+            clip_panel: None,
+            copying: None,
+            copied: None,
             save_context: false,
             finding_monitors: false,
             monitors_error: None,
@@ -296,6 +306,15 @@ impl Store {
         {
             self.context_sent = Some((label, s.context_report.clone()));
         }
+        let copying = match command {
+            Command::CopyClipHere(id) => Some((*id, Vec::new())),
+            Command::CopyClipTo { id, devices } => Some((*id, devices.clone())),
+            _ => None,
+        };
+        if copying.is_some() || *command == Command::ClearClips {
+            self.close_clip();
+            self.copying = copying.map(|(id, devices)| (command.line(), id, devices));
+        }
         if command.needs_confirmation() {
             self.waiting.push(Waiting {
                 line: command.line(),
@@ -303,6 +322,12 @@ impl Store {
             });
         }
         self.bridge.run(command);
+    }
+
+    /// Closes what stands under an entry of the clipboard history.
+    fn close_clip(&mut self) {
+        self.clip_panel = None;
+        self.copied = None;
     }
 
     /// Finds the app's sign-in entry in the OS, makes one of 0.2.0 or older start in the tray, and
@@ -585,6 +610,8 @@ impl Store {
                 // Another run of the service counts its copies from 1 again.
                 if state != ServiceState::Connected {
                     self.thumbnails.clear();
+                    self.close_clip();
+                    self.copying = None;
                 }
                 // Nor a "file send". While it connects, lines still wait.
                 if !matches!(state, ServiceState::Connected | ServiceState::Connecting) {
@@ -598,6 +625,10 @@ impl Store {
                     .iter_mut()
                     .for_each(|sent| sent.update(&snapshot, self.received));
                 self.fetch_thumbnails(&snapshot);
+                let panel = self.clip_panel.take();
+                self.clip_panel = panel.and_then(|p| p.follow(&snapshot));
+                let there = |id: u32| snapshot.clips.iter().any(|c| c.id == id);
+                self.copied = self.copied.take().filter(|c| there(c.id));
                 self.waiting.retain(|w| w.taken.is_none());
                 self.volumes.retain(|(peer, source, volume, _)| {
                     model::listen_of(&snapshot, peer, *source).is_some_and(|l| l.volume != *volume)
@@ -639,7 +670,17 @@ impl Store {
                     self.notice = Some(Notice::new(true, i18n::service(&why)));
                 }
             }
+            // Said under the entry it is about.
+            FromService::Reply {
+                line,
+                result: Ok(answer),
+            } if model::is_clip_line(&line) => {
+                if let Some((_, id, asked)) = self.copying.take_if(|(sent, ..)| *sent == line) {
+                    self.copied = Some(model::CopiedClip::from_answer(id, asked, &answer));
+                }
+            }
             FromService::Reply { line, result } => {
+                self.copying.take_if(|(sent, ..)| *sent == line);
                 if let Some(waiting) = self.waiting.iter_mut().find(|w| w.line == line) {
                     waiting.taken = Some(Instant::now());
                 }
@@ -985,6 +1026,10 @@ pub struct MainWindow {
     confirm_delete: Option<String>,
     /// An open chooser of a context's card, with the context's ID.
     action_chooser: Option<(String, ActionChooser)>,
+    /// The entry of the clipboard history whose arrow has `clip_focus`: the last
+    /// one that was opened.
+    clip_arrow: Option<u32>,
+    clip_focus: FocusHandle,
     /// What the Clipboard page lists: `Some(true)`, the files. `None` until it
     /// was chosen: the files if nothing was copied yet.
     list_files: Option<bool>,
@@ -1146,6 +1191,8 @@ impl MainWindow {
             saving: None,
             confirm_delete: None,
             action_chooser: None,
+            clip_arrow: None,
+            clip_focus: cx.focus_handle(),
             list_files: None,
             topic: None,
             _subscriptions: subscriptions,
@@ -1183,6 +1230,18 @@ impl MainWindow {
         self.page = page;
         self.theme_override = Some(dark);
         self.dark = dark;
+    }
+
+    /// For renders: opens "Copy and share" of an entry of the clipboard history,
+    /// with other devices than before or not.
+    pub fn open_clip(&mut self, id: u32, changed: bool, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, _| {
+            let panel = s
+                .snapshot
+                .as_ref()
+                .and_then(|s| model::ClipPanel::of(s, id));
+            s.clip_panel = panel.map(|p| model::ClipPanel { changed, ..p });
+        });
     }
 
     /// For renders: what the Clipboard page lists.
@@ -1358,6 +1417,7 @@ impl MainWindow {
         self.menu = None;
         self.color = None;
         self.close_context_parts();
+        self.store.update(cx, |s, _| s.close_clip());
         cx.notify();
     }
 
@@ -1472,12 +1532,7 @@ impl MainWindow {
         let EditFor::Line(name_for) = &edit.name_for else {
             return;
         };
-        let text = &edit.text.text;
-        let command = match name_for {
-            NameFor::Save => model::save_command(s, text, &self.members),
-            _ => model::name_command(name_for, text),
-        };
-        match command {
+        match model::typed_command(s, name_for, &edit.text.text, &self.members) {
             Ok(command) => {
                 if let Command::ContextSave { name, .. } = &command {
                     self.saving = Some((name.clone(), s.context_report.clone()));
@@ -2598,6 +2653,108 @@ mod tests {
         assert!(cx.debug_bounds("save-setup").is_none());
         cx.update(|window, _| assert!(button.is_focused(window)));
         assert!(lines(&sent).is_empty());
+    }
+
+    /// An old copy stays here unless its panel sends it, and that only to the names
+    /// on the screen: devices that join meanwhile have to be accepted first. What
+    /// became of it is the service's answer.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "GPUI records element bounds only in debug builds"
+    )]
+    fn an_old_copy_goes_to_the_devices_on_the_screen(cx: &mut TestAppContext) {
+        use wsf_core::clip::{ClipKind, ClipState, going_line};
+        let mut mac = crate::model::tests::online_mac();
+        mac.clipboard_shared = true;
+        let id = mac.peer.id;
+        let other = DeviceId([3; 32]);
+        let (store, view, sent, cx) = connected(cx, vec![mac], Page::Clipboard);
+        let edit = |cx: &mut VisualTestContext, change: &dyn Fn(&mut Snapshot)| {
+            store.update(cx, |s, cx| {
+                let mut snapshot = s.snapshot.clone().unwrap();
+                change(&mut snapshot);
+                s.apply(FromService::Snapshot(Box::new(snapshot)));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let answer = |cx: &mut VisualTestContext, line: &str, result| {
+            store.update(cx, |s, cx| {
+                let line = line.into();
+                s.apply(FromService::Reply { line, result });
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let has = |cx: &mut VisualTestContext, what| cx.debug_bounds(what).is_some();
+        edit(cx, &|s| {
+            let text =
+                |n| crate::model::tests::clip(n, ClipKind::Text, Some(0xaa), &[ClipState::Pasted]);
+            s.clips = vec![text(4), text(3)];
+        });
+
+        click(cx, "clip-4-copy");
+        assert_eq!(lines(&sent), ["clipboard copy 4 here"]);
+        assert!(!has(cx, "clip-4-copied"), "not before the answer");
+        let done = || Ok("copied on this device only\n".to_string());
+        answer(cx, "clipboard copy 4 here", done());
+        assert!(has(cx, "clip-4-copied"));
+        store.read_with(cx, |s, _| assert!(s.notice.is_none()));
+
+        // One panel at a time, and it takes the confirmation away.
+        click(cx, "clip-3-share-open");
+        assert!(has(cx, "clip-3-share") && !has(cx, "clip-4-copied"));
+        click(cx, "clip-4-share-open");
+        assert!(has(cx, "clip-4-share") && !has(cx, "clip-3-share"));
+        let arrow = view.read_with(cx, |v, _| v.clip_focus.clone());
+        cx.simulate_keystrokes("escape");
+        assert!(!has(cx, "clip-4-share"));
+        cx.update(|window, _| assert!(arrow.is_focused(window)));
+
+        // Another device joins while it is open: a click does nothing until its
+        // name was accepted.
+        click(cx, "clip-4-share-open");
+        edit(cx, &|s| {
+            let mut peer = s.peers[0].clone();
+            (peer.peer.id, peer.peer.name) = (other, "Attic PC".into());
+            s.peers.push(peer);
+        });
+        click(cx, "clip-4-share");
+        assert!(lines(&sent).is_empty());
+        click(cx, "clip-4-share-accept");
+        click(cx, "clip-4-share");
+        let line = format!("clipboard copy 4 to {other},{id}");
+        assert_eq!(lines(&sent), std::slice::from_ref(&line));
+        cx.update(|window, _| assert!(arrow.is_focused(window)));
+        answer(cx, &line, Ok(going_line(&id, "Mac")));
+        store.read_with(cx, |s, _| {
+            assert_eq!(s.copied.as_ref().unwrap().went, [id]);
+        });
+
+        // A refusal is an error, not a confirmation; and another run of the
+        // service counts its copies anew.
+        click(cx, "clip-4-copy");
+        let refused = Err("configuration error: clip 4 is not kept any more".into());
+        answer(cx, "clipboard copy 4 here", refused);
+        assert!(!has(cx, "clip-4-copied"));
+        store.read_with(cx, |s, _| assert!(s.notice.as_ref().unwrap().error));
+        store.update(cx, |s, _| s.notice = None);
+        click(cx, "clip-4-share-open");
+        store.update(cx, |s, cx| {
+            s.apply(FromService::State(ServiceState::Connecting));
+            s.apply(FromService::State(ServiceState::Connected));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!has(cx, "clip-4-share"));
+
+        // An older service shares every copy, as its button always did.
+        lines(&sent);
+        edit(cx, &|s| s.clips_copy_here = false);
+        assert!(!has(cx, "clip-4-share-open"));
+        click(cx, "clip-4-copy");
+        assert_eq!(lines(&sent), ["clipboard copy 4"]);
     }
 
     fn row_of(prefix: &str, id: DeviceId) -> &'static str {

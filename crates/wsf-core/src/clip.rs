@@ -206,6 +206,17 @@ pub struct ClipPeer {
     pub done: u64,
 }
 
+/// What `clipboard copy <n> to` prints for each device the copy goes to.
+pub fn going_line(device: &DeviceId, name: &str) -> String {
+    format!("on its way to {} {name}", device.short())
+}
+
+/// Whether a text of [`going_line`]s has one for this device.
+pub fn is_going(text: &str, device: &DeviceId) -> bool {
+    let start = going_line(device, "");
+    text.lines().any(|line| line.starts_with(&start))
+}
+
 /// One entry of the clipboard history for clients. It never goes into a log,
 /// an event line or a report.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

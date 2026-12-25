@@ -1,18 +1,17 @@
 //! The Clipboard page: what is on its way, then the clipboard history or the
 //! files that ended (D74 to D77).
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Image, ObjectFit, Role, Stateful, div, img, prelude::*,
+    AnyElement, Context, Div, FontWeight, KeyDownEvent, ObjectFit, Role, Stateful, Window, div,
+    img, prelude::*,
 };
 use wsf_core::clip::ClipKind;
+use wsf_core::control::Snapshot;
 
 use super::icons::Icon;
 use super::kit::{Kind, Tone, Ui, eid, px};
 use super::{MainWindow, Page, on_run, send_files};
-use crate::model::{self, ClipRow, Command, FileRow};
+use crate::model::{self, ClipPanel, ClipRow, Command, FileRow};
 use crate::{i18n, tr};
 
 impl MainWindow {
@@ -65,6 +64,7 @@ impl MainWindow {
             ui.segment(id, label, files == list_files)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.list_files = Some(files);
+                    this.store.update(cx, |s, _| s.close_clip());
                     cx.notify();
                 }))
         };
@@ -133,7 +133,8 @@ impl MainWindow {
                     tr!("Copied items stay in memory until the background service stops."),
                     model::sharing_text(s, os)
                 )))
-                .child(self.clip_list(ui, clips, &store.thumbnails, live)),
+                .child(self.clip_list(ui, s, clips, cx))
+                .children(model::apps_text(s).map(|text| ui.muted("apps-note", text).mt(px(10.)))),
         };
         div()
             .child(ui.header(tr!("Clipboard"), none, send))
@@ -224,26 +225,80 @@ impl MainWindow {
     }
 
     /// The clipboard history, one row each: what was copied, where it came from
-    /// and went, and "Copy".
+    /// and went, "Copy here", and beside it the way to share it as well.
     fn clip_list(
         &self,
         ui: &Ui,
+        s: &Snapshot,
         rows: Vec<ClipRow>,
-        thumbnails: &HashMap<u32, Option<Arc<Image>>>,
-        live: bool,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let store = self.store.read(cx);
+        let (thumbnails, live) = (&store.thumbnails, store.live().is_some());
         let count = rows.len();
         let rows = rows.into_iter().enumerate().map(|(i, row)| {
             let key = format!("clip-{}", row.id);
             let copy = row.copy.map(|command| {
-                ui.action(
-                    eid(format!("{key}-copy")),
-                    Icon::Copy,
-                    tr!("Copy"),
-                    Kind::Normal,
+                let (label, name) = match command {
+                    Command::CopyClip(_) => {
+                        (tr!("Copy"), tr!("Copy again: {title}", title = row.title))
+                    }
+                    _ => (
+                        tr!("Copy here"),
+                        i18n::labeled(tr!("Copy here"), &row.title),
+                    ),
+                };
+                ui.action(eid(format!("{key}-copy")), Icon::Copy, label, Kind::Normal)
+                    .debug_selector(|| format!("{key}-copy"))
+                    .aria_label(name)
+                    .when(live, |b| b.on_click(on_run(&self.store, command)))
+            });
+            let id = row.id;
+            let panel = store.clip_panel.as_ref().filter(|p| p.id == id);
+            let open = panel.is_some();
+            let arrow = (row.share && live).then(|| {
+                ui.icon_button(
+                    eid(format!("{key}-share-open")),
+                    Icon::Down,
+                    tr!("Copy and share: {title}", title = row.title),
                 )
-                .aria_label(tr!("Copy again: {title}", title = row.title))
-                .when(live, |b| b.on_click(on_run(&self.store, command)))
+                .debug_selector(|| format!("{key}-share-open"))
+                .border_color(ui.t.line)
+                .aria_expanded(open)
+                .when(self.clip_arrow == Some(id), |b| {
+                    b.track_focus(&self.clip_focus.clone().tab_stop(!ui.modal))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.close_clip();
+                        let now = s.snapshot.as_ref().filter(|_| !open);
+                        s.clip_panel = now.and_then(|now| ClipPanel::of(now, id));
+                        cx.notify();
+                    });
+                    this.focus_arrow(id, window, cx);
+                }))
+            });
+            let actions = copy.map(|copy| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(copy)
+                    .children(arrow)
+            });
+            let panel = panel.map(|panel| self.clip_panel(ui, s, &key, panel, cx));
+            let copied = store.copied.as_ref().filter(|c| c.id == id).map(|copied| {
+                let text = copied.text(s, std::env::consts::OS);
+                ui.text(eid(format!("{key}-copied")), text)
+                    .debug_selector(|| format!("{key}-copied"))
+                    .role(Role::Status)
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .rounded(ui.radius())
+                    .bg(ui.t.side)
+                    .text_color(ui.t.ok)
             });
             let icon = match row.kind {
                 ClipKind::Image => Icon::Image,
@@ -291,12 +346,122 @@ impl MainWindow {
                         .children(problems),
                 )
                 .child(ui.muted(eid(format!("{key}-when")), row.when).flex_none())
-                .children(copy)
+                .children(actions)
+                .children(panel)
+                .children(copied)
+                .when(open, |d| {
+                    d.on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.store.update(cx, |s, cx| {
+                                s.close_clip();
+                                cx.notify();
+                            });
+                            this.focus_arrow(id, window, cx);
+                        }
+                    }))
+                })
         });
         div()
             .id("list-copied-rows")
             .role(Role::List)
             .aria_label(tr!("Copied"))
             .children(rows)
+    }
+
+    /// Puts the focus on the arrow of an entry, which opened what closes now.
+    fn focus_arrow(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.clip_arrow = Some(id);
+        window.focus(&self.clip_focus, cx);
+        cx.notify();
+    }
+
+    /// Who gets a copy, under its entry. After other devices began or stopped
+    /// sharing, their names have to be accepted before the button works, so that a
+    /// click that was on its way does not send it to them.
+    fn clip_panel(
+        &self,
+        ui: &Ui,
+        s: &Snapshot,
+        key: &str,
+        panel: &ClipPanel,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = panel.id;
+        let send = ui
+            .button(
+                eid(format!("{key}-share")),
+                tr!("Copy and share"),
+                Kind::Primary,
+            )
+            .debug_selector(|| format!("{key}-share"));
+        let send = match panel.changed {
+            true => ui.off(send, tr!("Check the names first")),
+            false => {
+                let command = panel.share();
+                send.on_click(cx.listener(move |this, _, window, cx| {
+                    this.send(command.clone(), cx);
+                    this.focus_arrow(id, window, cx);
+                }))
+            }
+        };
+        let seen = panel.to.clone();
+        let changed = panel.changed.then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.))
+                .mt(px(8.))
+                .child(
+                    ui.text(
+                        eid(format!("{key}-share-changed")),
+                        tr!("Other devices share the clipboard now. Check the names."),
+                    )
+                    .max_w_full()
+                    .text_color(ui.t.warn),
+                )
+                .child(
+                    ui.button(
+                        eid(format!("{key}-share-accept")),
+                        tr!("Use these devices"),
+                        Kind::Normal,
+                    )
+                    .debug_selector(|| format!("{key}-share-accept"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |s, cx| {
+                            // Only the names that were on the screen.
+                            if let Some(panel) = &mut s.clip_panel
+                                && panel.to == seen
+                            {
+                                panel.changed = false;
+                            }
+                            cx.notify();
+                        })
+                    })),
+                )
+        });
+        let words = ui.words(
+            &format!("{key}-share-to"),
+            panel.title(),
+            panel.names(s),
+            Tone::Muted,
+        );
+        div()
+            .w_full()
+            .px(px(16.))
+            .py(px(12.))
+            .rounded(ui.radius())
+            .bg(ui.t.accent_soft)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(words)
+                    .child(send),
+            )
+            .children(changed)
     }
 }
